@@ -66,9 +66,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the pool inside a tenant scope gets that tenant's connections, and connections without a tenant
   outside one. `TenantDb::pool()` hands a tenant's pool to libraries and ORMs such as SeaORM.
 - Core: `TenancyBuilder::listener_with` and `Events`, for listeners that dispatch events.
+- Core: fleet runs (`tenantry::fleet`). `Tenancy::for_each_tenant` has `concurrency`, `only` and
+  `continue_on_error`. It runs work inside each tenant's scope (`run`) or without initializing
+  tenancy (`each`), one task per tenant, and returns a per-tenant report.
+- Core: background jobs. `TenantEnvelope` carries a tenant id with a job, and `Tenancy::run_job`
+  reloads the tenant and runs the job in a fresh scope. `JobError::TenantGone` marks a permanent
+  failure.
+- `tenantry-sqlx`: `MigrateFleet`, which migrates every tenant's database or schema and
+  dispatches `Migrated`.
+- `tenantry-axum` crate: the `CurrentTenant<T>` extractor (also as `Option<CurrentTenant<T>>`) and
+  the `Db` extractor. Both fail closed with `404`, and wiring mistakes give `500`.
 - Core: optional `serde` feature for `TenantId`; deserializing validates.
 - `docker-compose.yml` with PostgreSQL 17 for the integration tests, which CI now runs.
 - Examples: `core_only`, `tower_hello`, `axum_sqlx` (one app on all three isolation strategies),
-  and `seaorm` (SeaORM on all three, with no ORM-specific integration).
+  `seaorm` (SeaORM on all three, with no ORM-specific integration), `fleet` (fleet migrate and
+  fleet run), and `jobs` (a queue with tenant envelopes).
 - CI: rustfmt, clippy, tests on Linux (with PostgreSQL) and macOS, docs, MSRV 1.94, and the core
   built without default features.

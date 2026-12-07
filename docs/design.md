@@ -73,7 +73,7 @@ Small adjustments made while implementing, recorded so this document stays accur
     optional `serde` feature for `TenantId`, where deserializing validates.
   - Provisioning is a `Provisioner` listener (create, migrate, and remove on failure), not a
     `provision().then(migrate)` builder. Seeding is left to the application's own listener.
-- **M4 (in progress):**
+- **M4:**
   - New crate `tenantry-postgres`, which holds the driver-independent part of `tenantry-sqlx`: name
     validation and quoting, the SQL of each strategy, RLS policy generation and the audit query.
     `InvalidDatabaseName` became `InvalidName`, and `rls::policy_sql` returns `InvalidName`.
@@ -82,6 +82,26 @@ Small adjustments made while implementing, recorded so this document stays accur
     integration code, shown by `examples/seaorm.rs`.
   - The `sqlite` and `metrics` features of `tenantry-sqlx` are dropped for v0.1. SQLite isn't
     needed for tests now that CI runs PostgreSQL.
+  - Fleet runs have two modes:
+    - `run(|ctx| …)` initializes tenancy for each tenant, like a request;
+    - `each(|tenant| …)` doesn't. Migrations use `each`, so a maintenance-mode listener that
+      vetoes `Initializing` can't block the migration that ends maintenance.
+
+    Each tenant runs in its own task, so a panic fails that tenant, not the run. Runs are
+    fail-fast by default: after a failure no new tenant starts, and the rest are reported as
+    skipped.
+  - `fleet migrate` is the `MigrateFleet` extension trait in `tenantry-sqlx`
+    (`for_each_tenant().migrate(isolation, migrator)`), since the core knows no driver. It
+    dispatches `Migrated` per tenant, and refuses row-level mode, where the schema is shared.
+  - `TenantEnvelope` derives `serde` behind the core `serde` feature. `run_job` calls the job
+    closure inside the scope, not only its future.
+  - `tenantry-axum` has `CurrentTenant<T>` and `Db`. Optional tenants use axum 0.8's native
+    `Option<CurrentTenant<T>>` instead of a separate `OptionalTenant<T>`. The database extractor
+    is a wrapper, `Db(TenantDb)`, because Rust's orphan rule forbids implementing axum's trait
+    for `tenantry-sqlx`'s type in a third crate.
+  - Reporting which migrations a run applied is best effort when two processes migrate the
+    same tenant at once: both may report the same versions. The database state is still correct,
+    because sqlx's advisory lock serializes them (tested).
 
 ---
 
@@ -898,52 +918,54 @@ parameters), and each use splices only names that were validated and then quoted
 ## 8. Provisioning, migrations and fleet operations
 
 ```rust
-// Provisioning (triggered by the on_created listener, or called directly)
-pools.provision(&tenant).await?;   // CREATE DATABASE "{prefix}{id}" [TEMPLATE tpl] OWNER role
-pools.drop_database(&tenant, DropOptions { force: true }).await?; // DROP DATABASE ... WITH (FORCE)
+// Provisioning: the Provisioner listener on `Created`, or directly.
+isolation.provision(&tenant).await?;    // CREATE DATABASE / CREATE SCHEMA
+isolation.migrate(&tenant, &MIGRATOR).await?;
+isolation.deprovision(&tenant).await?;  // drains the pool, then DROP DATABASE … WITH (FORCE)
 
-// Per-tenant migrations: the usual sqlx Migrator, in a separate directory
+// Per-tenant migrations: the usual sqlx Migrator, in a separate directory.
 static TENANT_MIGRATIONS: Migrator = sqlx::migrate!("./migrations/tenant");
 
-// fleet migrate
+// fleet migrate (tenantry_sqlx::MigrateFleet)
 let report = tenancy.for_each_tenant()
     .concurrency(8)
     .only([id_a, id_b])            // --tenants=
-    .continue_on_error(true)
-    .migrate(&pools, &TENANT_MIGRATIONS)
-    .await;
+    .continue_on_error()
+    .migrate(isolation, &TENANT_MIGRATIONS)
+    .await?;
 
-// fleet run — any closure, with the tenant context installed
+// fleet run: any closure, with the tenant context installed
 let report = tenancy.for_each_tenant()
     .concurrency(16)
     .run(|ctx| async move {
-        let db = TenantDb::current()?;
-        sqlx::query("UPDATE settings SET ...").execute(&db).await?;
+        let mut tx = TenantDb::current()?.begin().await?;
+        sqlx::query("UPDATE settings SET …").execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     })
     .await;
 
-report.succeeded(); report.failed(); // Vec<(TenantId, Error)>, per-tenant durations
+report.succeeded(); report.failed(); report.skipped(); // per tenant, with durations
 ```
 
 - **Safe database names.** Database names come from a validated `TenantId` and are also quoted as
   identifiers (`quote_ident`). `CREATE DATABASE` doesn't accept bind parameters (`$1`), so this is
   critical.
-- **Explicit drops.** `DROP DATABASE` requires an explicit `DeleteOptions::confirm()`. By default
-  `delete` removes the record and deprovisions only if asked to. Before dropping, the tenant's pool
+- **Explicit drops.** Nothing drops a database or schema unless the application calls
+  `deprovision`, or opts in with `Provisioner::deprovision_on_delete()`. Before dropping, the tenant's pool
   is drained: it waits for leases, with a timeout, as `laravel-tenanted` does.
 - **Concurrency bounded twice:** by `concurrency(n)` and by the global connection budget, since each
   tenant in the fleet run takes a reservation like any other. A `fleet run` on a worker can't
   take the database down.
 - **Migration locking.** sqlx already takes an advisory lock per database while migrating, so two
-  replicas migrating at the same time don't collide. A test will verify this.
-- **`create` is all-or-nothing.** If a step after the `INSERT` fails (provisioning, migration), it
-  is compensated in reverse order (`DROP DATABASE` if it was created, then delete the record), and
-  `TenancyError::CreateFailed` reports which step failed. No half-created tenants.
+  replicas migrating at the same time don't collide (tested).
+- **`create` is all-or-nothing.** If a step after the `INSERT` fails (provisioning, migration),
+  the `Provisioner` removes what it created and returns the error, and `create` deletes the
+  record. No half-created tenants.
 - **Templates.** `CREATE DATABASE ... TEMPLATE tenant_template` copies an already-migrated
   database. It is much faster than migrating from scratch, and optional.
-- **No CLI in v0.1.** These are library functions; `examples/fleet.rs` shows how to build
-  `fleet migrate` / `fleet run` with `clap` in about 30 lines.
+- **No CLI in v0.1.** These are library functions; `examples/fleet.rs` shows `fleet migrate`
+  and `fleet run`, to wrap in whatever CLI the application already has.
 
 ---
 
