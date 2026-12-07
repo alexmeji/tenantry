@@ -30,6 +30,16 @@
   impossible**.
 - **Proposed MSRV:** Rust **1.94** (required by sqlx 0.9; edition 2024 alone would need 1.85).
 
+## Changes since approval
+
+Small adjustments made while implementing, recorded so this document stays accurate:
+
+- **M1:** `create` returns `()` (it used to return a `TenantContext`); `delete` takes no options
+  (dropping a database belongs to `tenantry-sqlx`); bootstrappers and listeners return `BoxError`
+  instead of dedicated error types; `Bootstrapper::bootstrap` reads the tenant from the
+  `ContextBuilder` instead of a separate parameter; `Created` carries the tenant and is a blocking
+  event; `EndReason::Failed` was dropped (`run` can't know whether a generic output is a failure).
+
 ---
 
 ## 1. Research: what exists and what it lacks
@@ -468,8 +478,11 @@ impl<S: TenantStore> Tenancy<S> {
     /// fleet run — see §8.
     pub fn for_each_tenant(&self) -> FleetRun<'_, S>;
 
-    pub async fn create(&self, tenant: S::Tenant) -> Result<TenantContext, TenancyError>;
-    pub async fn delete(&self, id: &TenantId, opts: DeleteOptions) -> Result<(), TenancyError>;
+    pub async fn create(&self, tenant: S::Tenant) -> Result<(), TenancyError>;
+    pub async fn delete(&self, id: &TenantId) -> Result<(), TenancyError>;
+
+    /// Integrations fire their own events (DatabaseCreated, Migrated) through this.
+    pub async fn dispatch(&self, event: &TenancyEvent<'_>) -> Result<(), TenancyError>;
 }
 
 let tenancy = Tenancy::builder(store)
@@ -484,8 +497,9 @@ let tenancy = Tenancy::builder(store)
 ```rust
 pub trait Bootstrapper: Send + Sync + 'static {
     /// Prepare tenant-scoped resources and put them in the context being built.
-    fn bootstrap(&self, tenant: &dyn AnyTenant, ctx: &mut ContextBuilder)
-        -> impl Future<Output = Result<(), BootstrapError>> + Send;
+    /// The tenant is available as `ctx.tenant()`.
+    fn bootstrap(&self, ctx: &mut ContextBuilder)
+        -> impl Future<Output = Result<(), BoxError>> + Send;
     /// Undo external side effects. Most bootstrappers don't need it (§6.4).
     fn revert(&self, ctx: &TenantContext) -> impl Future<Output = ()> + Send { async {} }
 }
@@ -510,28 +524,31 @@ the database never costs a connection.
 #[non_exhaustive]
 pub enum TenancyEvent<'a> {
     Creating { tenant: &'a dyn AnyTenant },          // can veto
-    Created { ctx: &'a TenantContext },
+    Created { tenant: &'a dyn AnyTenant },           // blocking: an error rolls back creation
     Initializing { tenant: &'a dyn AnyTenant },       // can veto (e.g. maintenance mode)
     Initialized { ctx: &'a TenantContext },
     Ending { ctx: &'a TenantContext, reason: EndReason },
     Ended { id: &'a TenantId, reason: EndReason },
     DatabaseCreated { id: &'a TenantId },
-    Migrated { id: &'a TenantId, applied: &'a [i64] },
+    Migrated { id: &'a TenantId, versions: &'a [i64] },
     Deleting { id: &'a TenantId },                    // can veto
     Deleted { id: &'a TenantId },
 }
 
-pub enum EndReason { Completed, Failed, Panicked, Cancelled }
+#[non_exhaustive]
+pub enum EndReason { Completed, Panicked, Cancelled }
 
 pub trait Listener: Send + Sync + 'static {
-    fn handle(&self, event: &TenancyEvent<'_>) -> impl Future<Output = Result<(), ListenerError>> + Send;
+    fn handle(&self, event: &TenancyEvent<'_>) -> impl Future<Output = Result<(), BoxError>> + Send;
 }
 ```
 
 The error policy is explicit, unlike `let _ =`:
 
-- An error in an `-ing` event **aborts the operation**.
-- An error in an `-ed` event is logged with `tracing::error!` and counted in a metric, and the
+- An error in a *blocking* event — `Creating`, `Created`, `Initializing`, `Deleting` — **aborts the
+  operation**. `Created` is blocking because provisioning hangs off it: if a listener fails there,
+  the tenant record is deleted again, so a tenant whose database couldn't be created never exists.
+- An error in any other event is logged with `tracing::error!` and counted in a metric, and the
   operation carries on, because it already happened.
 
 `#[non_exhaustive]` lets us add events without a semver break.
@@ -553,7 +570,10 @@ pub enum TenancyError {
     #[error("tenant not found")]                   Forbidden,
     #[error("tenant is in maintenance")]           Maintenance,
     #[error(transparent)] Store(#[from] StoreError),
-    #[error(transparent)] Bootstrap(#[from] BootstrapError),
+    #[error("bootstrapper `{bootstrapper}` failed for tenant `{tenant}`")]
+    Bootstrap { bootstrapper: &'static str, tenant: TenantId, #[source] source: BoxError },
+    #[error("listener rejected the `{event}` event")]
+    Listener { event: &'static str, #[source] source: BoxError },
     // ...
 }
 ```
@@ -625,7 +645,8 @@ to the future, **there is no state to "revert" so that the next unit of work sta
 happens automatically. External side effects (`Bootstrapper::revert`, the `Ending`/`Ended` events)
 are handled like this:
 
-- **Completed / Failed:** they run inline with `.await`.
+- **Completed:** they run inline with `.await`. (Whether the future's *output* is an error is the
+  caller's business; tenancy ended normally either way.)
 - **Panicked:** the panic is caught with `catch_unwind` on the future
   (`futures::FutureExt::catch_unwind`), the reverts run, and the panic is resumed.
 - **Cancelled** (the future is dropped, e.g. the client closed the connection): Rust has no
@@ -747,7 +768,7 @@ pub struct CentralDb(PgPool);
 ```
 
 There is no `impl From<CentralDb> for TenantDb` and no "default" pool. A tenant with no database
-assigned makes initialization fail (`BootstrapError::NoDatabase`) instead of falling back to the
+assigned makes initialization fail (a `TenancyError::Bootstrap` from the sqlx bootstrapper) instead of falling back to the
 central database.
 
 An extra check, on in debug builds and tests and optional in production: when a tenant connection
