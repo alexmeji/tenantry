@@ -46,8 +46,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
+      - name: Core without default features
+        run: cargo check -p tenantry --no-default-features
       - name: Run examples
-        run: cargo run -p tenantry-examples --bin core_only
+        run: |
+          cargo run -p tenantry-examples --bin core_only
+          cargo run -p tenantry-examples --bin tower_hello
 
   docs:
     name: docs

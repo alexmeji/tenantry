@@ -11,7 +11,17 @@ license.workspace = true
 name = "core_only"
 path = "core_only.rs"
 
+[[bin]]
+name = "tower_hello"
+path = "tower_hello.rs"
+
 [dependencies]
+axum = { version = "0.8.4", default-features = false, features = ["tokio"] }
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+tenantry-tower.workspace = true
+tower = { workspace = true, features = ["util"] }
 tenantry.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 tracing.workspace = true
