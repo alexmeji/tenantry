@@ -39,6 +39,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     that can pick the tenant from client input is refused without an authorizer.
   - `TenantBody`, which keeps streaming response bodies inside the tenant scope.
   - `CentralOnlyLayer`, which keeps central routes off tenant domains.
-- Examples: `core_only` and `tower_hello`.
-- CI: rustfmt, clippy, tests on Linux and macOS, docs, MSRV 1.94, and the core built without
-  default features.
+- `tenantry-sqlx` crate, with the three isolation strategies of Laravel tenancy on PostgreSQL:
+  - `Isolation`, chosen once at startup: `Database(TenantPools)`, `Schema(SchemaPerTenant)` or
+    `RowLevel(RowLevel)`. Application code is the same for all three.
+  - `TenantPools`: one pool per tenant database under a global connection budget. Each pool
+    reserves its connections before it is built, and the reservation is released only after the
+    pool is closed. Idle pools are evicted in LRU order, pools in use (leased) never are, and a
+    full budget of busy pools fails with `Exhausted`. Builds are single-flight and rate-limited,
+    and `verify` checks the budget against the server's `max_connections`.
+  - `SchemaPerTenant`: one schema per tenant, selected through `search_path`. Connections are
+    reset to a nonexistent schema when they go back to the pool.
+  - `RowLevel`: shared tables with a tenant column, enforced by PostgreSQL Row-Level Security.
+    `rls::policy_sql` generates the policy, `rls::audit` finds unprotected tables, and roles that
+    bypass RLS are refused.
+  - `TenantDb`, which fails closed outside a tenant scope, with `acquire` and `begin`.
+  - `transaction_pooler()` for PgBouncer-style poolers: only transactions, with `SET LOCAL`.
+  - `SqlxBootstrapper`, which puts a `TenantDb` in every tenant context.
+  - `Provisioner`, a listener that creates and migrates a new tenant's database or schema and
+    removes it again if any step fails.
+  - `PgTenantStore`: tenants as JSON in the central database, domains in their own table, and
+    keyset-paginated iteration.
+- Core: `TenancyBuilder::listener_with` and `Events`, for listeners that dispatch events.
+- Core: optional `serde` feature for `TenantId`; deserializing validates.
+- `docker-compose.yml` with PostgreSQL 17 for the integration tests, which CI now runs.
+- Examples: `core_only`, `tower_hello`, and `axum_sqlx`, which runs one app on all three
+  isolation strategies.
+- CI: rustfmt, clippy, tests on Linux (with PostgreSQL) and macOS, docs, MSRV 1.94, and the core
+  built without default features.

@@ -52,6 +52,27 @@ Small adjustments made while implementing, recorded so this document stays accur
   - `CentralOnlyLayer` takes an explicit list of central hosts, like Laravel tenancy's `central_domains`.
   - Tenancy ends (the `Ended` event) when the response headers are ready. A streaming body keeps
     the context alive and in scope until it finishes.
+- **M3:**
+  - **Scope change: all three Laravel tenancy isolation strategies are in v0.1, on PostgreSQL.** The
+    original plan shipped database-per-tenant only. M3 adds schema-per-tenant (`SchemaPerTenant`,
+    selected through `search_path`) and single-database tenancy with a tenant column
+    (`RowLevel`), chosen through one `Isolation` enum. Single-database isolation is enforced by
+    PostgreSQL Row-Level Security rather than by query scoping in application code (see §7.4).
+  - `IsolationStrategy` (a public trait, §7.4 of the approved design) became a closed `Isolation`
+    enum. Three strategies don't need an extension point yet, and an enum keeps the per-acquire
+    setup in one audited place.
+  - `TenantDb` does not implement `sqlx::Executor`. It hands out connections (`acquire`) and
+    transactions (`begin`) that deref to `PgConnection`, so `&mut *conn` is the executor. The
+    shared-database modes must configure each connection before use, and that can't be done
+    behind a borrowed executor without owning the connection.
+  - `CentralDb` is not a type: the central database is a plain `PgPool`, and `TenantDb` can only
+    come from a tenant scope or `Isolation::tenant_db`, so there's nothing to confuse it with.
+  - `TenantPools::verify(replicas)` returns an error when the budget doesn't fit; it doesn't warn.
+  - The core gained `TenancyBuilder::listener_with`, which hands a listener an `Events` handle,
+    so integrations can dispatch `DatabaseCreated` and `Migrated` themselves. It also gained an
+    optional `serde` feature for `TenantId`, where deserializing validates.
+  - Provisioning is a `Provisioner` listener (create, migrate, and remove on failure), not a
+    `provision().then(migrate)` builder. Seeding is left to the application's own listener.
 
 ---
 
@@ -200,7 +221,8 @@ the `archtechx/tenancy` source (branches `3.x`, `v3.4.0`, `master`).
 | Events `Creating/Created`, `Initializing/Initialized`, `Ending/Ended`, `Bootstrapping/…`, `DatabaseCreated/Migrated/Seeded/Deleted` | `TenancyEvent` (§5.6) | Domain events, resource-syncing events and `Saving/Updating` come later. |
 | `JobPipeline` (`CreateDatabase → Migrate → Seed`, synchronous by default) | `provision().then(migrate(M)).then(seed(f))` as a listener | |
 | `QueueTenancyBootstrapper` | `TenantEnvelope` + `run_job` | See below. |
-| Pending tenants, resource syncing, impersonation, maintenance mode, RLS | Out of scope for v0.1 | Maintenance mode is cheap to add as a listener that vetoes `Initializing`. |
+| Single-database mode (`BelongsToTenant` global scopes; RLS in v4) | `RowLevel`: PostgreSQL RLS policies, always on | Scoping lives in the database, so raw queries are covered too (§7.4). |
+| Pending tenants, resource syncing, impersonation, maintenance mode | Out of scope for v0.1 | Maintenance mode is cheap to add as a listener that vetoes `Initializing`. |
 
 **The queue lesson, precisely.** In v3 (through 3.4) the bootstrapper added `tenant_id` to the job
 payload and initialized the tenant on `JobProcessing`, but it **never reverted**. A long-running
@@ -226,9 +248,9 @@ In `tenantry` all three failures are impossible by design:
 - `DB::` and raw queries are not scoped (single-database mode).
 - `unique` validation rules are not scoped.
 - v3 cache isolation relies on tags alone.
-- With RLS (v4), PgBouncer in transaction mode can leak the session variable between tenants. This
-  matters for when we build single-database support: use `SET LOCAL` inside a transaction, never
-  a session-level `SET`.
+- With RLS (v4), PgBouncer in transaction mode can leak the session variable between tenants.
+  `tenantry-sqlx` handles it with `transaction_pooler()`: behind such a pooler only transactions
+  are allowed, and their setting is `SET LOCAL` (§7.4).
 
 ### 1.6 Research conclusion
 
@@ -718,7 +740,7 @@ use.
 ```rust
 let pools = TenantPools::builder()
     .admin_url(env::var("DATABASE_ADMIN_URL")?)   // for CREATE/DROP DATABASE
-    .tenant_url_template("postgres://app:{password}@db/{database}") // or connect options
+    .tenant_options(app_role_options)   // optional: a less privileged role for tenant connections
     .global_max_connections(300)        // total budget for this process
     .per_tenant_max_connections(4)
     .idle_timeout(Duration::from_secs(60))
@@ -737,7 +759,7 @@ let pools = TenantPools::builder()
   is, once its connections are actually closed on the server, not when the pool leaves the cache.
   Otherwise there would briefly be more real connections than the budget.
 - **Back-pressure.** If every pool is in use and there is no budget, `acquire` waits up to
-  `acquire_timeout` and then returns `PoolError::Exhausted`. The LRU never grows past the cap (the
+  `acquire_timeout` and then returns `Error::Exhausted`. The LRU never grows past the cap (the
   `laravel-tenanted` limit is *soft*).
 - **Single-flight.** If 50 cold requests for the same tenant arrive at once, **one** pool is built
   and the rest wait for it (an async `OnceCell` per entry).
@@ -745,8 +767,7 @@ let pools = TenantPools::builder()
 - **Storm protection** (an idea from rustango). A semaphore caps how many pools are built
   concurrently (`max_concurrent_pool_builds`, default 8). After a deploy, 2,000 cold tenants don't
   open 2,000 TLS handshakes against the database at once.
-- **Boot check.** `TenantPools::verify(&admin)` reads `SHOW max_connections` and warns (or fails,
-  configurable) if `global_max × expected_replicas` plus the central pool doesn't fit.
+- **Boot check.** `TenantPools::verify(replicas)` reads `SHOW max_connections` and fails if `global_max × expected_replicas` plus the central pool doesn't fit.
 - **Metrics** (optional `metrics` feature): live pools, reservations in use, evictions, acquire
   wait time, pool builds.
 
@@ -770,41 +791,70 @@ Proxy, which will be documented.
 ### 7.3 Fail-closed access
 
 ```rust
-/// Handle to the current tenant's database. Only obtainable inside a tenant scope.
-pub struct TenantDb { /* lease */ }
+/// The current tenant's database, whichever isolation strategy is in use.
+pub struct TenantDb { /* tenant id + strategy target + lazily taken pool lease */ }
 impl TenantDb {
-    pub fn current() -> Result<TenantDb, TenancyError>;   // Err(NoTenant) outside a scope
-    pub async fn acquire(&self) -> Result<PoolConnection<Postgres>, PoolError>;
-    pub async fn begin(&self) -> Result<Transaction<'static, Postgres>, PoolError>;
-}
-impl<'c> sqlx::Executor<'c> for &'c TenantDb { /* delegates to the tenant pool */ }
-
-/// The central (landlord) database. A different type on purpose.
-pub struct CentralDb(PgPool);
-```
-
-There is no `impl From<CentralDb> for TenantDb` and no "default" pool. A tenant with no database
-assigned makes initialization fail (a `TenancyError::Bootstrap` from the sqlx bootstrapper) instead of falling back to the
-central database.
-
-An extra check, on in debug builds and tests and optional in production: when a tenant connection
-is opened, `after_connect` compares `current_database()` with the expected name.
-
-### 7.4 Open to other strategies (not implemented yet)
-
-```rust
-pub trait IsolationStrategy: Send + Sync + 'static {
-    /// Which physical pool serves this tenant (database-per-tenant: one per tenant;
-    /// schema-per-tenant and single-db: shared).
-    fn pool_key(&self, tenant: &dyn AnyTenant) -> PoolKey;
-    /// Per-acquire setup (schema: SET search_path; single-db: SET LOCAL app.tenant_id for RLS).
-    fn on_acquire(&self, conn: &mut PgConnection, tenant: &TenantId)
-        -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    pub fn current() -> Result<TenantDb, Error>;               // Err(NoTenant) outside a scope
+    pub async fn acquire(&self) -> Result<TenantConnection, Error>;   // derefs to PgConnection
+    pub async fn begin(&self) -> Result<TenantTransaction, Error>;    // derefs to PgConnection
 }
 ```
 
-The cache is keyed by `PoolKey`, not `TenantId`, so schema-per-tenant and single-database fit
-without changing the pool manager. v0.1 ships only `DatabasePerTenant`.
+There is no "default" pool to fall back to. `TenantDb` comes either from a tenant scope (put there
+by `SqlxBootstrapper`) or from `Isolation::tenant_db(&tenant)` in manual mode. A tenant whose
+database name is invalid makes initialization fail instead of falling back to the central
+database.
+
+An extra check, on by default: when a tenant connection is opened in database-per-tenant mode,
+`after_connect` compares `current_database()` with the expected name.
+
+### 7.4 Three isolation strategies
+
+`Isolation` is an enum with one variant per strategy; application code only sees `TenantDb`.
+
+| | `Database(TenantPools)` | `Schema(SchemaPerTenant)` | `RowLevel(RowLevel)` |
+|---|---|---|---|
+| Tenant data | its own database | its own schema | shared tables + tenant column |
+| Pools | one per tenant, budgeted (§7.2) | one shared pool | one shared pool |
+| Per-checkout setup | none | `search_path` = tenant schema | `tenantry.tenant_id` = tenant id |
+| Provisioning | `CREATE DATABASE` | `CREATE SCHEMA` | nothing |
+| Migrations | per tenant | per tenant, inside the schema | once, centrally |
+| Deprovisioning | drain the pool, `DROP DATABASE … WITH (FORCE)` | `DROP SCHEMA … CASCADE` | the application's (FK cascades) |
+
+**Shared-pool hygiene.** In both shared modes, `acquire()` sets the tenant on the connection
+(`set_config` with bind parameters, never string formatting), and an `after_release` hook resets
+it before the connection goes back to the pool. If the reset fails, the connection is closed
+instead of reused. `begin()` scopes the setting to the transaction (`SET LOCAL` semantics), so
+PostgreSQL discards it at commit or rollback. A connection with no tenant has:
+
+- in schema mode, `search_path` = a schema that doesn't exist, so an unqualified table name fails
+  instead of resolving somewhere unexpected;
+- in row-level mode, an empty `tenantry.tenant_id`, so policies match no rows and inserts fail.
+
+**Why RLS for single-database mode.** Laravel tenancy v3 scopes queries in the ORM
+(`BelongsToTenant`), which misses raw queries, `DB::` calls, and `unique` validation. We have no
+ORM to hook into, and a filter the application must remember is a filter someone forgets.
+PostgreSQL Row-Level Security moves the rule into the database:
+
+- `rls::policy_sql(table, column, type)` generates the migration SQL: a column default from the
+  setting, `ENABLE` and `FORCE ROW LEVEL SECURITY`, and one policy with `USING` and `WITH CHECK`.
+- `RowLevel::build` refuses a role that bypasses RLS (superuser or `BYPASSRLS`) unless
+  `allow_rls_bypass()` is called, which is meant for tooling only.
+- `rls::audit` lists tables that have the tenant column but no complete protection. Run it in a
+  test or at startup.
+
+**Transaction-mode poolers.** PgBouncer (`pool_mode = transaction`), RDS Proxy and similar may run
+consecutive statements of one client connection on different server connections, so a setting on
+a bare connection is unsafe there. `transaction_pooler()` makes `acquire()` fail with
+`TransactionRequired`; tenant work goes through `begin()`.
+
+**Limits of schema mode.** It stops code that forgets the tenant. It doesn't stop code that names
+another tenant's schema explicitly, since all tenants share one role. Per-tenant roles are the
+planned defense in depth (§9.3).
+
+**`AssertSqlSafe`.** sqlx 0.9 refuses SQL built at runtime unless it is wrapped in
+`AssertSqlSafe`. Only DDL needs it here (`CREATE`/`DROP DATABASE` and `SCHEMA`, which take no bind
+parameters), and each use splices only names that were validated and then quoted.
 
 ---
 
@@ -1053,7 +1103,7 @@ with `tenantry::current()`.
 |---|---|---|
 | M1 | Workspace, CI (fmt, clippy -D warnings, tests, docs, MSRV), core: `TenantId`, `Tenant`, `TenantStore` (in-memory), context + `spawn`, `Tenancy::run`, bootstrappers, events | `examples/core_only.rs` |
 | M2 | HTTP resolvers + combinators + `Authorizer`, `tenantry-tower` (incl. `TenantBody`) | `examples/tower_hello.rs` |
-| M3 | `tenantry-sqlx`: `TenantPools` (budget, LRU, single-flight, leases), `TenantDb`, `PgTenantStore`, provisioning | `examples/axum_sqlx.rs` |
+| M3 | `tenantry-sqlx`: three isolation strategies (database, schema, row-level with RLS), `TenantPools` (budget, LRU, single-flight, leases), `TenantDb`, `PgTenantStore`, provisioning and per-tenant migrations | `examples/axum_sqlx.rs` |
 | M4 | Migrations, `for_each_tenant`, `TenantEnvelope`/`run_job`, `tenantry-axum` | `examples/fleet.rs`, `examples/jobs.rs` |
 | M5 | `tenantry-test`, README (5-minute quickstart + "Coming from Laravel tenancy"), CHANGELOG, publish 0.1.0 | `examples/isolation_tests.rs` |
 

@@ -1,7 +1,8 @@
 # tenantry
 
-Multi-tenancy for Rust services: framework-agnostic, secure by default, and built for
-database-per-tenant on PostgreSQL.
+Multi-tenancy for Rust services: framework-agnostic and secure by default. On PostgreSQL, tenants
+get their own database, their own schema, or their own rows in shared tables (enforced by
+Row-Level Security).
 
 > **Status: pre-alpha.** The API is being built in the open and is not published yet.
 > See [`docs/design.md`](docs/design.md) for the design.
