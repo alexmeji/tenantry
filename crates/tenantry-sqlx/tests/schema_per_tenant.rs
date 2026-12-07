@@ -193,3 +193,35 @@ async fn the_bare_pool_follows_the_tenant_scope() {
     schemas.pool().close().await;
     common::drop_databases(&admin, &database).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrating_the_fleet_of_schemas() {
+    use tenantry_sqlx::MigrateFleet as _;
+
+    let Some((admin, database, schemas)) = setup().await else {
+        return;
+    };
+    let isolation = Isolation::from(schemas.clone());
+    let tenants: Vec<Hotel> = (0..4).map(|i| hotel(&format!("m{i}"))).collect();
+    for tenant in &tenants {
+        isolation.provision(tenant).await.unwrap();
+    }
+    let tenancy = Tenancy::builder(InMemoryStore::with_tenants(tenants)).build();
+
+    let report = tenancy
+        .for_each_tenant()
+        .concurrency(4)
+        .migrate(schemas.clone(), common::migrator().await)
+        .await
+        .unwrap();
+    assert!(
+        report.is_success(),
+        "{:?}",
+        report.failed().collect::<Vec<_>>()
+    );
+    assert!(report.succeeded().all(|(_, versions)| versions == &[1, 2]));
+
+    drop(tenancy);
+    schemas.pool().close().await;
+    common::drop_databases(&admin, &database).await;
+}

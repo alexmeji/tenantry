@@ -336,3 +336,102 @@ async fn a_failed_migration_leaves_no_half_created_tenant() {
     drop(tenancy);
     common::drop_databases(&admin, &prefix).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrating_the_fleet_stays_within_the_budget() {
+    use tenantry_sqlx::MigrateFleet as _;
+
+    let Some(options) = common::admin_options() else {
+        return;
+    };
+    let prefix = common::unique_prefix();
+    let admin = common::admin_pool(&options).await;
+    // Room for two pools at a time, while the fleet run asks for four tenants at once.
+    let pools = pools(&options, &prefix)
+        .global_max_connections(4)
+        .per_tenant_max_connections(2)
+        .build()
+        .unwrap();
+    let ids: Vec<String> = (0..6).map(|i| format!("f{i}")).collect();
+    let tenants: Vec<Hotel> = ids.iter().map(|i| hotel(i)).collect();
+    for tenant in &tenants {
+        pools.create_database(tenant).await.unwrap();
+    }
+    // One tenant whose database was never created.
+    let store = InMemoryStore::with_tenants(tenants.into_iter().chain([hotel("nodb")]));
+    let seen = Seen::default();
+    let tenancy = Tenancy::builder(store).listener(seen.clone()).build();
+
+    let migrator = Arc::new(common::migrator().await);
+    let report = tenancy
+        .for_each_tenant()
+        .concurrency(4)
+        .continue_on_error()
+        .migrate(pools.clone(), Arc::clone(&migrator))
+        .await
+        .unwrap();
+    assert_eq!(report.succeeded().count(), 6);
+    assert!(report.succeeded().all(|(_, versions)| versions == &[1, 2]));
+    let failed: Vec<&str> = report.failed().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(failed, ["nodb"]);
+    assert_eq!(
+        seen.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("migrated"))
+            .count(),
+        6
+    );
+    assert!(pools.stats().reserved <= 4);
+    assert!(pools.stats().evictions >= 4);
+
+    // Up to date: nothing applied the second time.
+    let report = tenancy
+        .for_each_tenant()
+        .only(ids.iter().map(|i| i.parse().unwrap()))
+        .migrate(pools.clone(), migrator)
+        .await
+        .unwrap();
+    assert!(report.is_success());
+    assert!(report.succeeded().all(|(_, versions)| versions.is_empty()));
+
+    drop(tenancy);
+    drop(pools);
+    common::drop_databases(&admin, &prefix).await;
+}
+
+/// Two processes migrating the same tenant at once: sqlx's advisory lock serializes them, so both
+/// succeed and each migration is applied exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_migrations_of_one_tenant_do_not_collide() {
+    let Some(options) = common::admin_options() else {
+        return;
+    };
+    let prefix = common::unique_prefix();
+    let admin = common::admin_pool(&options).await;
+    // Two independent `TenantPools`, like two replicas.
+    let (a, b) = (
+        pools(&options, &prefix).build().unwrap(),
+        pools(&options, &prefix).build().unwrap(),
+    );
+    let tenant = hotel("shared");
+    let database = a.create_database(&tenant).await.unwrap();
+    let migrator = common::migrator().await;
+
+    let (ra, rb) = tokio::join!(a.migrate(&tenant, &migrator), b.migrate(&tenant, &migrator));
+    ra.unwrap();
+    rb.unwrap();
+
+    let db = common::admin_pool(&options.clone().database(&database)).await;
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(applied, [1, 2]);
+    db.close().await;
+
+    drop((a, b));
+    common::drop_databases(&admin, &prefix).await;
+}

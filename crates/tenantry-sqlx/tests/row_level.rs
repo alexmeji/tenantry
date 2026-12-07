@@ -363,3 +363,23 @@ async fn behind_a_transaction_pooler_the_bare_pool_never_carries_a_tenant() {
     row_level.pool().close().await;
     teardown(&admin, &database).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fleet_migrations_are_refused_in_row_level_mode() {
+    use tenantry_sqlx::MigrateFleet as _;
+
+    let Some((admin, database, _owner, app)) = setup().await else {
+        return;
+    };
+    let row_level = RowLevel::builder(app).build().await.unwrap();
+    let tenancy = Tenancy::builder(InMemoryStore::with_tenants([hotel("a")])).build();
+    let err = tenancy
+        .for_each_tenant()
+        .migrate(row_level.clone(), common::migrator().await)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+
+    row_level.pool().close().await;
+    teardown(&admin, &database).await;
+}

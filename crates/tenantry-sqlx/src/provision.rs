@@ -54,7 +54,7 @@ enum Source {
 }
 
 impl MigratorRef {
-    fn get(&self) -> &Migrator {
+    pub(crate) fn get(&self) -> &Migrator {
         match &self.0 {
             Source::Static(m) => m,
             Source::Shared(m) => m,
