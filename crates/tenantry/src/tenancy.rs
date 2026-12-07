@@ -4,6 +4,9 @@ use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 
+use crate::fleet::ForEachTenant;
+use crate::job::{JobError, TenantEnvelope};
+
 use futures_util::FutureExt as _;
 use tracing::Instrument as _;
 
@@ -133,6 +136,39 @@ impl<S: TenantStore> Tenancy<S> {
             .await?
             .ok_or(TenancyError::NotFound)?;
         self.run(tenant, fut).await
+    }
+
+    /// Starts a fleet run: work for every tenant, or for some of them, with bounded concurrency.
+    /// See [`fleet`](crate::fleet).
+    pub fn for_each_tenant(&self) -> ForEachTenant<S> {
+        ForEachTenant::new(self.clone())
+    }
+
+    /// Runs a background job for the tenant in `envelope`: reloads the tenant from the store,
+    /// initializes a fresh tenant scope, runs `f(job)` inside it, and ends the scope.
+    ///
+    /// `f` is called inside the scope, so even code it runs before its first `.await` sees the
+    /// tenant.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::TenantGone`] if the tenant was deleted since the job was enqueued (permanent:
+    /// don't retry), and [`JobError::Tenancy`] if loading or initializing failed.
+    pub async fn run_job<J, F, Fut>(
+        &self,
+        envelope: TenantEnvelope<J>,
+        f: F,
+    ) -> Result<Fut::Output, JobError>
+    where
+        F: FnOnce(J) -> Fut,
+        Fut: Future,
+    {
+        let TenantEnvelope { tenant, job } = envelope;
+        match self.run_by_id(&tenant, async move { f(job).await }).await {
+            Ok(output) => Ok(output),
+            Err(TenancyError::NotFound) => Err(JobError::TenantGone(tenant)),
+            Err(err) => Err(JobError::Tenancy(err)),
+        }
     }
 
     /// Runs `fut` in an explicit central scope.

@@ -29,7 +29,9 @@ mod bootstrap;
 mod context;
 mod error;
 mod event;
+pub mod fleet;
 mod id;
+mod job;
 mod propagate;
 pub mod resolve;
 mod store;
@@ -41,6 +43,7 @@ pub use context::{ContextBuilder, TenantContext, current, current_tenant, try_cu
 pub use error::{BoxError, StoreError, TenancyError};
 pub use event::{EndReason, Listener, TenancyEvent};
 pub use id::{InvalidTenantId, MAX_LEN as MAX_TENANT_ID_LEN, TenantId};
+pub use job::{JobError, TenantEnvelope};
 pub use propagate::{FutureExt, Scoped, spawn, spawn_blocking};
 pub use store::{InMemoryStore, TenantStore};
 pub use tenancy::{Events, Tenancy, TenancyBuilder};

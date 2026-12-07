@@ -21,7 +21,7 @@ http = { workspace = true, optional = true }
 futures-core.workspace = true
 futures-util.workspace = true
 pin-project-lite.workspace = true
-serde = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 tracing.workspace = true
