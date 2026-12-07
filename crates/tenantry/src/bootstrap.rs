@@ -7,10 +7,11 @@ use crate::error::BoxError;
 
 /// Prepares tenant-scoped resources when tenancy initializes for a tenant.
 ///
-/// # How this differs from Laravel tenancy
+/// # Nothing global changes
 ///
-/// In Laravel, a bootstrapper *changes global state* (the default database connection, the cache
-/// prefix) and `revert()` restores it, so the next request starts clean. Here a bootstrapper
+/// In frameworks with process-wide state, tenancy setup *changes global state* (the default
+/// database connection, the cache prefix) and has to restore it, so the next request starts
+/// clean. Here a bootstrapper
 /// **inserts a resource into the context** with [`ContextBuilder::insert`], and code reads it back
 /// with [`TenantContext::get`]. Nothing global changes, so nothing needs restoring: when the
 /// tenant scope ends, the context is dropped.

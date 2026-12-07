@@ -19,7 +19,7 @@ const PAGE_SIZE: i64 = 200;
 
 /// A [`TenantStore`] backed by two tables in the central database (see [`SETUP_SQL`]).
 ///
-/// The whole tenant is stored as JSON, like Laravel tenancy's `data` column: add fields to your
+/// The whole tenant is stored as JSON in a `data` column: add fields to your
 /// tenant type without a migration. Domains live in their own table, so a domain lookup is an
 /// index lookup, and a domain belongs to at most one tenant.
 pub struct PgTenantStore<T> {

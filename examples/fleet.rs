@@ -1,5 +1,4 @@
-//! Milestone 4: fleet operations, the equivalent of `php artisan fleet migrate` and
-//! `fleet run`.
+//! Milestone 4: fleet operations, migrating every tenant and running code for every tenant.
 //!
 //! Creates five hotels, each with its own database, then:
 //!
@@ -93,7 +92,7 @@ async fn main() -> Result<(), BoxError> {
         .bootstrapper(SqlxBootstrapper::<Hotel>::new(pools.clone()))
         .build();
 
-    // fleet migrate
+    // Migrate every tenant.
     let migrator = Migrator::new(Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/migrations"
@@ -107,7 +106,7 @@ async fn main() -> Result<(), BoxError> {
     print("migrate: versions applied", &report);
     assert!(report.is_success());
 
-    // fleet run: any code, inside each tenant's scope.
+    // Run any code for every tenant, inside each tenant's scope.
     let report = tenancy
         .for_each_tenant()
         .concurrency(4)

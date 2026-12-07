@@ -4,8 +4,7 @@
 
 ## What was done
 
-- Added the `tenantry-sqlx` crate, with the same three isolation strategies as Laravel tenancy, on
-  PostgreSQL:
+- Added the `tenantry-sqlx` crate, with three isolation strategies on PostgreSQL:
   - **database per tenant**: one pool per tenant database, under a global connection budget;
   - **schema per tenant**: one database, with each connection's `search_path` pointed at the
     tenant's schema;
@@ -27,8 +26,8 @@
 The original plan left single-database tenancy for later. Halfway through the milestone we pulled
 it in, because it's how most SaaS apps start. That forced the real question.
 
-Laravel tenancy scopes queries in Eloquent: a global scope adds `WHERE tenant_id = ?`. It works
-until a query skips the ORM, such as a raw query, a `DB::` call, or a `unique` validation rule.
+The usual approach scopes queries in the ORM: a global scope adds `WHERE tenant_id = ?`. It works
+until a query skips the ORM, such as a raw query or a uniqueness check.
 A Rust library has no ORM to hook into, and a filter that every developer must remember is a
 filter someone eventually forgets.
 
@@ -52,8 +51,8 @@ column but no policy, and the example runs it at startup.
   with a one-connection pool: tenants take turns on the same physical connection, and nothing
   carries over.
 - **Poolers in front of PostgreSQL change the rules.** PgBouncer in transaction mode can run two
-  statements of one client on different server connections. That leak is the one Laravel tenancy's v4 RLS
-  docs warn about. With `transaction_pooler()`, `acquire()` fails and only transactions are
+  statements of one client on different server connections. That is the classic
+  way session-level settings leak between clients. With `transaction_pooler()`, `acquire()` fails and only transactions are
   allowed. Their setting is `SET LOCAL`, which PostgreSQL discards at commit.
 - **sqlx 0.9 refuses SQL built at runtime** unless it is wrapped in `AssertSqlSafe`. That was
   annoying for an hour and then useful. `CREATE DATABASE` can't take bind parameters, so database

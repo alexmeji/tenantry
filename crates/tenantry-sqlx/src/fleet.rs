@@ -1,4 +1,4 @@
-//! `fleet migrate`: migrating every tenant's database or schema.
+//! Fleet migrations: migrating every tenant's database or schema.
 
 use std::future::Future;
 use std::sync::Arc;

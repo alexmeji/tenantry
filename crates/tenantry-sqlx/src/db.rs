@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::pools::{PoolLease, TenantPools};
 use crate::shared::{Mode, RowLevel, SchemaPerTenant, SharedPool, apply};
 
-/// How tenants' data is kept apart. The three strategies of Laravel tenancy, on PostgreSQL:
+/// How tenants' data is kept apart. Three strategies, on PostgreSQL:
 ///
 /// | Strategy | Where a tenant's data lives | What keeps it apart |
 /// |---|---|---|

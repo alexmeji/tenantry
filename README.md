@@ -16,8 +16,8 @@ Row-Level Security).
   ORM plugin.
 - **Framework-agnostic core.** A Tower layer makes it work with Axum, Tonic and anything else built
   on Tower.
-- **Adding tenancy shouldn't force a rewrite.** Inspired by the developer experience of
-  the established Laravel tenancy packages for Laravel.
+- **Adding tenancy shouldn't force a rewrite.** Handlers and queries stay as they are: the tenant
+  comes from the request's scope, not from parameters threaded through every call.
 - **Operable.** Per-tenant pools with LRU eviction under a hard global connection budget, plus
   fleet-wide migrations with bounded concurrency.
 

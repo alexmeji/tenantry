@@ -19,8 +19,7 @@ use crate::layer::not_found;
 /// `404 Not Found`.
 ///
 /// Put it on central routes (sign-up, admin, marketing pages), which have no tenant. Without it,
-/// those routes are also reachable on every tenant's domain, a footgun Laravel tenancy documents
-/// for v3.
+/// those routes are also reachable on every tenant's domain.
 ///
 /// ```
 /// use tenantry_tower::CentralOnlyLayer;

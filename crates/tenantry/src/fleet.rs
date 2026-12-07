@@ -1,5 +1,4 @@
-//! Fleet operations: running work for every tenant, the equivalent of Laravel tenancy's
-//! `fleet run` and `fleet migrate`.
+//! Fleet operations: running work, or migrations, for every tenant.
 //!
 //! ```no_run
 //! # #[derive(Clone)] struct Hotel { id: tenantry::TenantId }
@@ -75,7 +74,7 @@ impl<S: TenantStore> ForEachTenant<S> {
         self
     }
 
-    /// Only these tenants, in this order (Laravel tenancy's `--tenants=`). An id that doesn't exist is
+    /// Only these tenants, in this order. An id that doesn't exist is
     /// reported as a failure.
     pub fn only(mut self, ids: impl IntoIterator<Item = TenantId>) -> Self {
         self.only = Some(ids.into_iter().collect());
@@ -97,7 +96,7 @@ impl<S: TenantStore> ForEachTenant<S> {
     /// Runs `f` for every tenant, inside the tenant's scope: tenancy is initialized (events and
     /// bootstrappers, as for a request), and `f` receives the context.
     ///
-    /// Use this for application work (`fleet run`). A tenant whose initialization fails, for
+    /// Use this for application work. A tenant whose initialization fails, for
     /// example because a listener vetoes `Initializing`, is reported as failed.
     pub async fn run<F, Fut, R>(self, f: F) -> FleetReport<R>
     where

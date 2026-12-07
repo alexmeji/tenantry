@@ -26,9 +26,9 @@
 //! # Ok(()) }
 //! ```
 //!
-//! Laravel tenancy v3 initialized tenancy when a job started but never reverted it, so a worker
-//! could run the next job as the previous job's tenant. Here each job gets its own scope, and the
-//! scope ends with the job: there is no worker-wide tenant to forget to reset.
+//! A common bug in job systems is setting the tenant when a job starts and never resetting it, so
+//! a worker runs the next job as the previous job's tenant. Here each job gets its own scope, and
+//! the scope ends with the job: there is no worker-wide tenant to forget to reset.
 
 use crate::context::current;
 use crate::error::TenancyError;

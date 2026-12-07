@@ -6,7 +6,7 @@ use crate::TenantId;
 
 /// A tenant record: your own type, usually a struct loaded from the central database.
 ///
-/// This is the equivalent of the `Tenant` model in Laravel tenancy. The only requirement is that
+/// The only requirement is that
 /// the tenant can report its [`TenantId`]; extra capabilities (such as "this tenant has its own
 /// database") are separate traits provided by integrations.
 ///

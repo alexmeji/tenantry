@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     that can pick the tenant from client input is refused without an authorizer.
   - `TenantBody`, which keeps streaming response bodies inside the tenant scope.
   - `CentralOnlyLayer`, which keeps central routes off tenant domains.
-- `tenantry-sqlx` crate, with the three isolation strategies of Laravel tenancy on PostgreSQL:
+- `tenantry-sqlx` crate, with three isolation strategies on PostgreSQL:
   - `Isolation`, chosen once at startup: `Database(TenantPools)`, `Schema(SchemaPerTenant)` or
     `RowLevel(RowLevel)`. Application code is the same for all three.
   - `TenantPools`: one pool per tenant database under a global connection budget. Each pool
@@ -79,7 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: optional `serde` feature for `TenantId`; deserializing validates.
 - `docker-compose.yml` with PostgreSQL 17 for the integration tests, which CI now runs.
 - Examples: `core_only`, `tower_hello`, `axum_sqlx` (one app on all three isolation strategies),
-  `seaorm` (SeaORM on all three, with no ORM-specific integration), `fleet` (fleet migrate and
-  fleet run), and `jobs` (a queue with tenant envelopes).
+  `seaorm` (SeaORM on all three, with no ORM-specific integration), `fleet` (migrating and running code
+  for every tenant), and `jobs` (a queue with tenant envelopes).
 - CI: rustfmt, clippy, tests on Linux (with PostgreSQL) and macOS, docs, MSRV 1.94, and the core
   built without default features.

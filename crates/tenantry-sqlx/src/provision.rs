@@ -10,8 +10,8 @@ use crate::db::Isolation;
 use crate::error::Error;
 use tenantry_postgres::TenantWithDatabase;
 
-/// A listener that gives every new tenant its storage, like Laravel tenancy's `CreateDatabase` and
-/// `MigrateDatabase` jobs, but synchronous: when [`Tenancy::create`](tenantry::Tenancy::create)
+/// A listener that gives every new tenant its storage (creates and migrates its database or
+/// schema), synchronously: when [`Tenancy::create`](tenantry::Tenancy::create)
 /// returns `Ok`, the tenant is ready to use.
 ///
 /// On `Created` it provisions (database or schema), dispatches `DatabaseCreated`, runs the

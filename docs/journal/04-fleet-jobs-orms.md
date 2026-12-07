@@ -13,10 +13,10 @@
   isolated: plain sqlx, SeaORM, or another library. The [`seaorm`](../../examples/seaorm.rs)
   example uses a plain SeaORM entity, with no tenant column and no tenant filter, and runs
   unchanged on all three strategies.
-- **Fleet operations.** `tenancy.for_each_tenant()` is our version of Laravel tenancy's `fleet run`
-  and `fleet migrate`:
+- **Fleet operations.** `tenancy.for_each_tenant()` runs code, or migrations, for every
+  tenant:
   - bounded concurrency;
-  - `--tenants=`-style filtering;
+  - filtering to named tenants;
   - fail-fast or continue-on-error;
   - a report for each tenant.
 
@@ -35,10 +35,9 @@
 **Should each ORM get its own integration?**
 
 The obvious design was one feature flag per ORM (`seaorm`, `diesel`, …), each hooking into
-that ORM's query layer, the way Laravel tenancy hooks Eloquent. We decided against it. A query-layer
+that ORM's query layer. We decided against it. A query-layer
 integration has to be written once per ORM, and each copy is another place to get isolation
-wrong. Laravel tenancy's single-database mode shows the risk: raw queries and `unique` rules slip past the
-ORM scope.
+wrong, and ORM-level scoping has a known gap: raw queries and uniqueness checks slip past it.
 
 So isolation lives in the connection. A connection handed to tenant A *is* tenant A's: its own
 database, a `search_path` set to A's schema, or a Row-Level Security setting. Whatever runs SQL on
@@ -66,7 +65,7 @@ and fails closed. It never gets another tenant's connection.
     only set or clear.
 
   None of this is in the docs' headlines.
-- **Migrations must not depend on the application's lifecycle.** `fleet run` initializes each
+- **Migrations must not depend on the application's lifecycle.** A fleet `run` initializes each
   tenant like a request would. Migrations deliberately don't: a maintenance-mode listener that
   blocks initialization would otherwise block the migration that ends the maintenance.
 - **A panic in one tenant shouldn't stop the fleet.** Each tenant runs in its own task, so a panic

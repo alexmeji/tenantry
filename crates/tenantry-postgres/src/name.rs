@@ -41,8 +41,8 @@ pub trait TenantWithDatabase: Tenant {
 /// Where a tenant's data lives: the name of its database (database per tenant) or schema (schema
 /// per tenant).
 ///
-/// A closed set of options: tenant data can't inject arbitrary connection settings (Laravel tenancy
-/// v3 merged any `tenancy_db_*` attribute into the connection config, and v4 had to restrict it).
+/// A closed set of options: tenant data can't inject arbitrary connection settings, such as a
+/// host, a user or a password, into the connection config.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum DatabaseLocation {

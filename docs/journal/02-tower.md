@@ -27,7 +27,7 @@
 
 Identifying the tenant from an `X-Tenant` header or a `/t/{tenant}` path is convenient, and it is
 how many APIs work. It is also how tenant-hopping bugs happen: any client can type any tenant id.
-Laravel tenancy leaves that to the application.
+Libraries usually leave that to the application.
 
 We made it a startup error instead. Every resolver declares how much its source can be trusted:
 

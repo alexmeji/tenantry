@@ -50,7 +50,7 @@ Panics get the same treatment. The library catches the panic, tears tenancy down
   signature. The public traits stay ergonomic: you write `async fn` in your `impl`. Internally,
   a small adapter boxes the future so different bootstrappers can live in one list. Users never
   see it.
-- **"Blocking" events need an explicit rule.** Laravel tenancy's `TenantCreated` triggers database
+- **"Blocking" events need an explicit rule.** Creating a tenant usually triggers database
   provisioning. If that fails, should the tenant exist? We made `Created` a blocking event: a
   listener failure deletes the record again. A tenant without its database is worse than no
   tenant.

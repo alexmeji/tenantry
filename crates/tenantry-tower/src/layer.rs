@@ -25,7 +25,7 @@ pub enum Mode {
     /// Reject it with `404 Not Found`. The default: tenant routes fail closed.
     #[default]
     Required,
-    /// Pass it to the inner service without a tenant ("universal" routes in Laravel tenancy).
+    /// Pass it to the inner service without a tenant (routes shared by tenants and the central app).
     /// The handler sees no tenant, and tenant lookups in it fail.
     Optional,
 }

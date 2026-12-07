@@ -97,7 +97,7 @@ impl<S: TenantStore> Tenancy<S> {
 
     /// Initializes tenancy for `tenant`, runs `fut` as that tenant, then ends tenancy.
     ///
-    /// This is Laravel tenancy's `tenancy()->run()`. Scopes nest: running another tenant inside
+    /// Scopes nest: running another tenant inside
     /// `fut` switches to it for the inner future only, and the outer tenant is back afterwards.
     ///
     /// `fut` also runs inside a `tracing` span carrying the tenant id.

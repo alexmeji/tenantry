@@ -1,6 +1,6 @@
 //! PostgreSQL multi-tenancy for [`tenantry`], on [sqlx](https://docs.rs/sqlx).
 //!
-//! Three ways to keep tenants apart, the same three as Laravel tenancy, chosen with [`Isolation`]:
+//! Three ways to keep tenants apart, chosen with [`Isolation`]:
 //!
 //! - **Database per tenant** ([`TenantPools`]): strongest isolation. One connection pool per
 //!   tenant database, under a global connection budget with LRU eviction.
