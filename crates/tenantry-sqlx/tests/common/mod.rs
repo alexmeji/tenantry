@@ -1,0 +1,142 @@
+//! Shared helpers for the PostgreSQL integration tests.
+//!
+//! The tests need `TENANTRY_TEST_DATABASE_URL` (a superuser URL, see `docker-compose.yml`). Without
+//! it they are skipped, unless `TENANTRY_REQUIRE_DB=1` (set in CI), where a missing database is a
+//! failure rather than a silent pass.
+
+#![allow(dead_code, unreachable_pub, clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use sqlx::migrate::Migrator;
+use sqlx::postgres::PgConnectOptions;
+use tenantry::{Tenant, TenantId};
+use tenantry_sqlx::TenantWithDatabase;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hotel {
+    pub id: TenantId,
+    pub name: String,
+}
+
+impl Tenant for Hotel {
+    fn id(&self) -> &TenantId {
+        &self.id
+    }
+}
+
+impl TenantWithDatabase for Hotel {}
+
+pub fn hotel(id: &str) -> Hotel {
+    Hotel {
+        id: id.parse().unwrap(),
+        name: format!("Hotel {id}"),
+    }
+}
+
+/// The admin connection options, or `None` to skip the test.
+pub fn admin_options() -> Option<PgConnectOptions> {
+    match std::env::var("TENANTRY_TEST_DATABASE_URL") {
+        Ok(url) => Some(
+            url.parse()
+                .expect("TENANTRY_TEST_DATABASE_URL is not a valid URL"),
+        ),
+        Err(_) => {
+            assert!(
+                std::env::var_os("TENANTRY_REQUIRE_DB").is_none(),
+                "TENANTRY_REQUIRE_DB is set but TENANTRY_TEST_DATABASE_URL is not"
+            );
+            eprintln!("skipping: TENANTRY_TEST_DATABASE_URL is not set");
+            None
+        }
+    }
+}
+
+/// A name prefix unique to this test run, so tests can run in parallel and leave nothing shared.
+pub fn unique_prefix() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("tt{:x}{n}_", (nanos ^ std::process::id()) & 0xff_ffff)
+}
+
+pub async fn admin_pool(options: &PgConnectOptions) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.clone())
+        .await
+        .unwrap()
+}
+
+pub async fn migrator() -> Migrator {
+    Migrator::new(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/migrations"
+    )))
+    .await
+    .unwrap()
+}
+
+pub async fn broken_migrator() -> Migrator {
+    Migrator::new(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/migrations_broken"
+    )))
+    .await
+    .unwrap()
+}
+
+/// Creates a scratch database and returns options pointing at it.
+pub async fn scratch_database(
+    admin: &PgPool,
+    options: &PgConnectOptions,
+    name: &str,
+) -> PgConnectOptions {
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+        .execute(admin)
+        .await
+        .unwrap();
+    options.clone().database(name)
+}
+
+/// Drops every database whose name starts with `prefix`.
+pub async fn drop_databases(admin: &PgPool, prefix: &str) {
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT datname FROM pg_database WHERE starts_with(datname, $1)")
+            .bind(prefix)
+            .fetch_all(admin)
+            .await
+            .unwrap();
+    for name in names {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(admin)
+        .await
+        .unwrap();
+    }
+}
+
+pub async fn database_exists(admin: &PgPool, name: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+        .bind(name)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+}
+
+/// Server connections open to databases starting with `prefix`.
+pub async fn open_connections(admin: &PgPool, prefix: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE starts_with(datname, $1)")
+        .bind(prefix)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+}

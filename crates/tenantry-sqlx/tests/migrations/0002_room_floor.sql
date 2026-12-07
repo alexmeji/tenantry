@@ -1,0 +1,1 @@
+ALTER TABLE rooms ADD COLUMN floor int NOT NULL DEFAULT 1;

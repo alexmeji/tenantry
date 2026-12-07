@@ -35,12 +35,24 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: test (ubuntu, PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TENANTRY_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:55432/postgres
+      # A missing database fails the run instead of skipping the PostgreSQL tests.
+      TENANTRY_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -48,10 +60,24 @@ jobs:
       - run: cargo test --workspace --all-features
       - name: Core without default features
         run: cargo check -p tenantry --no-default-features
+      - name: tenantry-sqlx without default features
+        run: cargo check -p tenantry-sqlx --no-default-features
       - name: Run examples
         run: |
           cargo run -p tenantry-examples --bin core_only
           cargo run -p tenantry-examples --bin tower_hello
+          cargo run -p tenantry-examples --bin axum_sqlx -- database
+          cargo run -p tenantry-examples --bin axum_sqlx -- schema
+          cargo run -p tenantry-examples --bin axum_sqlx -- row-level
+
+  test-macos:
+    name: test (macos, no database)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features
 
   docs:
     name: docs
