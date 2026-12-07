@@ -15,9 +15,9 @@ pub enum Error {
     #[error("connection budget exhausted: every tenant pool is in use")]
     Exhausted,
 
-    /// A database name or prefix is not a safe PostgreSQL identifier.
-    #[error("invalid database name: {0}")]
-    InvalidDatabaseName(&'static str),
+    /// A database, schema or prefix name is not a safe PostgreSQL identifier.
+    #[error(transparent)]
+    InvalidName(#[from] tenantry_postgres::InvalidName),
 
     /// The tenant's database is being dropped; new connections are refused.
     #[error("the tenant database is being dropped")]

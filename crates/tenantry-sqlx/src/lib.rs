@@ -23,7 +23,6 @@
 
 mod db;
 mod error;
-mod location;
 mod migrate;
 mod pools;
 mod provision;
@@ -34,9 +33,9 @@ mod store;
 
 pub use db::{Isolation, SqlxBootstrapper, TenantConnection, TenantDb, TenantTransaction};
 pub use error::{Error, Result};
-pub use location::{DatabaseLocation, TenantWithDatabase};
 pub use pools::{BudgetReport, PoolLease, PoolStats, TenantPools, TenantPoolsBuilder};
 pub use provision::{MigratorRef, Provisioner};
 pub use shared::{RowLevel, RowLevelMarker, SchemaMarker, SchemaPerTenant, SharedPoolBuilder};
 #[cfg(feature = "store")]
 pub use store::{PgTenantStore, SETUP_SQL};
+pub use tenantry_postgres::{DatabaseLocation, InvalidName, TenantWithDatabase};

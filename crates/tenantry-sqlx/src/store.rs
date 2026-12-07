@@ -12,18 +12,7 @@ use tenantry::{StoreError, Tenant, TenantId, TenantStore};
 
 /// The tables [`PgTenantStore`] uses. Idempotent; run it from a central migration or with
 /// [`PgTenantStore::setup`].
-pub const SETUP_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS tenants (
-    id         text PRIMARY KEY,
-    data       jsonb NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS tenant_domains (
-    domain    text PRIMARY KEY,
-    tenant_id text NOT NULL REFERENCES tenants (id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS tenant_domains_tenant_id ON tenant_domains (tenant_id);
-";
+pub const SETUP_SQL: &str = tenantry_postgres::sql::STORE_SETUP;
 
 /// Rows read per query by [`TenantStore::all`].
 const PAGE_SIZE: i64 = 200;

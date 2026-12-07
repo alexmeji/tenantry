@@ -1,24 +1,84 @@
 //! The two strategies that share one database: [`RowLevel`] and [`SchemaPerTenant`].
+//!
+//! # Tenant-aware pools
+//!
+//! A shared pool puts every connection it hands out in the tenant of the task asking for it.
+//!
+//! sqlx runs its pool hooks inside the future of the task that acquires the connection, so the
+//! hooks can read that task's tenant context:
+//!
+//! - `after_connect` runs for new connections;
+//! - `before_acquire` runs for idle ones;
+//! - `after_release` clears the tenant when the connection goes back to the pool. If clearing
+//!   fails, the connection is closed instead of reused.
+//!
+//! So anything that takes a `PgPool`, such as plain sqlx, SeaORM or another library, gets isolated
+//! connections inside a tenant scope, and connections with no tenant outside one. A connection is
+//! never handed out with another tenant's setting: idle connections have none, and a task without
+//! a tenant leaves it that way.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use sqlx::PgConnection;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use tenantry_postgres::sql::{self, TenantSetting};
 
 use crate::error::{Error, Result};
-use crate::location::validate_prefix;
-use crate::rls::TENANT_SETTING;
 
-/// The `search_path` of a schema-mode connection with no tenant. The schema doesn't exist, so an
-/// unqualified table name fails instead of resolving somewhere unexpected.
-pub(crate) const NO_TENANT_SCHEMA: &str = "tenantry_no_tenant";
+/// A pool shared by all tenants, with the hooks described in the module docs.
+#[derive(Clone)]
+pub(crate) struct SharedPool {
+    pub(crate) pool: PgPool,
+    /// Distinguishes this pool from others in the same process, so a hook only applies a
+    /// `TenantDb` that belongs to it.
+    pub(crate) id: u64,
+    pub(crate) transactions_only: bool,
+}
+
+/// Which shared strategy a pool serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    RowLevel,
+    Schema,
+}
+
+impl Mode {
+    fn reset_sql(self) -> &'static str {
+        match self {
+            Self::RowLevel => sql::RESET_ROW_LEVEL,
+            Self::Schema => sql::RESET_SCHEMA,
+        }
+    }
+}
+
+/// Puts `conn` in `setting`'s tenant, or clears it.
+pub(crate) async fn apply(
+    conn: &mut PgConnection,
+    mode: Mode,
+    setting: Option<&TenantSetting>,
+    local: bool,
+) -> Result<(), sqlx::Error> {
+    match setting {
+        // Bind parameters, not string formatting: the value never becomes SQL.
+        Some(setting) => sqlx::query(sql::SET_CONFIG)
+            .bind(setting.name())
+            .bind(setting.value())
+            .bind(local)
+            .execute(conn)
+            .await
+            .map(drop),
+        None => sqlx::query(mode.reset_sql()).execute(conn).await.map(drop),
+    }
+}
 
 /// Single-database tenancy: every tenant's rows live in the same tables, told apart by a tenant
 /// column, and PostgreSQL Row-Level Security enforces the separation (see [`rls`](crate::rls)).
 ///
-/// The pool is built by tenantry so that every connection is reset when it goes back to the pool:
-/// a connection never carries one tenant's id into the next checkout. If the reset fails, the
-/// connection is closed instead of reused.
+/// Its pool is tenant-aware: inside a tenant scope, any code using [`pool`](Self::pool) gets
+/// connections that only see that tenant's rows.
 ///
 /// ```no_run
 /// # async fn example() -> Result<(), tenantry_sqlx::Error> {
@@ -33,8 +93,7 @@ pub(crate) const NO_TENANT_SCHEMA: &str = "tenantry_no_tenant";
 /// ```
 #[derive(Clone)]
 pub struct RowLevel {
-    pub(crate) pool: PgPool,
-    pub(crate) transactions_only: bool,
+    pub(crate) shared: SharedPool,
 }
 
 impl RowLevel {
@@ -44,20 +103,24 @@ impl RowLevel {
         SharedPoolBuilder::new(options)
     }
 
-    /// The underlying pool. Connections from it carry **no** tenant (tenant tables look empty);
-    /// use [`TenantDb`](crate::TenantDb) for tenant work.
+    /// The tenant-aware pool. Inside a tenant scope its connections see only that tenant's rows;
+    /// outside one they see none.
+    ///
+    /// With [`transaction_pooler`](SharedPoolBuilder::transaction_pooler) its connections never
+    /// carry a tenant.
     #[must_use]
     pub fn pool(&self) -> &PgPool {
-        &self.pool
+        &self.shared.pool
     }
 }
 
 /// Schema-per-tenant: one database, one PostgreSQL schema per tenant (`{prefix}{id}`), selected
 /// through each connection's `search_path`.
 ///
-/// A connection gets the tenant's schema when it is checked out, and is reset to a schema that
-/// doesn't exist when it goes back to the pool, so an unqualified table name with no tenant fails
-/// rather than reading some other tenant's table.
+/// Its pool is tenant-aware: inside a tenant scope, any code using [`pool`](Self::pool) gets
+/// connections whose `search_path` is that tenant's schema. Outside one, the `search_path` is a
+/// schema that doesn't exist, so an unqualified table name fails rather than reading some other
+/// tenant's table.
 ///
 /// What this does and doesn't protect against: it stops code that *forgets* the tenant from
 /// reaching tenant data. It doesn't stop code that names another schema explicitly
@@ -65,11 +128,10 @@ impl RowLevel {
 /// defense in depth.
 #[derive(Clone)]
 pub struct SchemaPerTenant {
-    pub(crate) pool: PgPool,
-    pub(crate) options: std::sync::Arc<PgConnectOptions>,
+    pub(crate) shared: SharedPool,
+    pub(crate) options: Arc<PgConnectOptions>,
     pub(crate) prefix: String,
     pub(crate) extra_search_path: Vec<String>,
-    pub(crate) transactions_only: bool,
 }
 
 impl SchemaPerTenant {
@@ -79,26 +141,19 @@ impl SchemaPerTenant {
         SharedPoolBuilder::new(options)
     }
 
-    /// The underlying pool. Connections from it have no tenant schema; use
-    /// [`TenantDb`](crate::TenantDb) for tenant work.
+    /// The tenant-aware pool. Inside a tenant scope its connections use that tenant's schema;
+    /// outside one, unqualified names don't resolve.
     #[must_use]
     pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
-    /// The `search_path` value for `schema`.
-    pub(crate) fn search_path(&self, schema: &str) -> String {
-        std::iter::once(schema)
-            .chain(self.extra_search_path.iter().map(String::as_str))
-            .map(crate::location::quote_ident)
-            .collect::<Vec<_>>()
-            .join(", ")
+        &self.shared.pool
     }
 }
 
 impl fmt::Debug for RowLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RowLevel").finish_non_exhaustive()
+        f.debug_struct("RowLevel")
+            .field("transactions_only", &self.shared.transactions_only)
+            .finish_non_exhaustive()
     }
 }
 
@@ -107,6 +162,7 @@ impl fmt::Debug for SchemaPerTenant {
         f.debug_struct("SchemaPerTenant")
             .field("prefix", &self.prefix)
             .field("extra_search_path", &self.extra_search_path)
+            .field("transactions_only", &self.shared.transactions_only)
             .finish_non_exhaustive()
     }
 }
@@ -180,32 +236,50 @@ impl<M> SharedPoolBuilder<M> {
     ///
     /// Such poolers may run consecutive statements of one client connection on different server
     /// connections, so a tenant setting on a bare connection could apply to another tenant's
-    /// statements. With this option [`TenantDb::acquire`](crate::TenantDb::acquire) fails with
-    /// [`Error::TransactionRequired`] and tenant work goes through
-    /// [`TenantDb::begin`](crate::TenantDb::begin), whose setting is local to the transaction.
+    /// statements. With this option the pool never puts its connections in a tenant,
+    /// [`TenantDb::acquire`](crate::TenantDb::acquire) and
+    /// [`TenantDb::pool`](crate::TenantDb::pool) fail with [`Error::TransactionRequired`], and
+    /// tenant work goes through [`TenantDb::begin`](crate::TenantDb::begin), whose setting is local
+    /// to the transaction.
     #[must_use]
     pub fn transaction_pooler(mut self) -> Self {
         self.transactions_only = true;
         self
     }
 
-    fn pool_options(&self, reset_sql: &'static str) -> PgPoolOptions {
-        PgPoolOptions::new()
+    async fn connect(&self, mode: Mode) -> Result<SharedPool> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        // Behind a transaction-mode pooler, a session-level tenant setting is unsafe: hooks only
+        // ever clear it.
+        let ambient = !self.transactions_only;
+
+        let pool = PgPoolOptions::new()
             .max_connections(self.max_connections)
             .min_connections(0)
             .acquire_timeout(self.acquire_timeout)
             .idle_timeout(self.idle_timeout)
             .after_connect(move |conn, _| {
+                // Read synchronously, in the task acquiring the connection.
+                let setting = ambient.then(|| crate::db::ambient_setting(id)).flatten();
+                Box::pin(async move { apply(conn, mode, setting.as_ref(), false).await })
+            })
+            .before_acquire(move |conn, _| {
+                let setting = ambient.then(|| crate::db::ambient_setting(id)).flatten();
                 Box::pin(async move {
-                    sqlx::query(reset_sql).execute(&mut *conn).await?;
-                    Ok(())
+                    // Idle connections never carry a tenant (`after_release` clears it, or the
+                    // connection is closed), so without a tenant there is nothing to do.
+                    if let Some(setting) = setting {
+                        apply(conn, mode, Some(&setting), false).await?;
+                    }
+                    Ok(true)
                 })
             })
             .after_release(move |conn, _| {
                 Box::pin(async move {
                     // Keep the connection only if the reset worked; otherwise sqlx closes it.
-                    match sqlx::query(reset_sql).execute(&mut *conn).await {
-                        Ok(_) => Ok(true),
+                    match apply(conn, mode, None, false).await {
+                        Ok(()) => Ok(true),
                         Err(err) => {
                             tracing::warn!(
                                 error = &err as &dyn std::error::Error,
@@ -216,6 +290,14 @@ impl<M> SharedPoolBuilder<M> {
                     }
                 })
             })
+            .connect_with(self.options.clone())
+            .await?;
+
+        Ok(SharedPool {
+            pool,
+            id,
+            transactions_only: self.transactions_only,
+        })
     }
 }
 
@@ -236,26 +318,15 @@ impl SharedPoolBuilder<RowLevelMarker> {
     ///
     /// [`Error::RlsBypass`] if the role ignores Row-Level Security, and connection errors.
     pub async fn build(self) -> Result<RowLevel> {
-        const RESET: &str = "SELECT set_config('tenantry.tenant_id', '', false)";
-        debug_assert!(RESET.contains(TENANT_SETTING));
-        let pool = self
-            .pool_options(RESET)
-            .connect_with(self.options.clone())
+        let shared = self.connect(Mode::RowLevel).await?;
+        let bypasses: bool = sqlx::query_scalar(sql::ROLE_BYPASSES_RLS)
+            .fetch_one(&shared.pool)
             .await?;
-
-        let bypasses: bool = sqlx::query_scalar(
-            "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-        )
-        .fetch_one(&pool)
-        .await?;
         if bypasses && !self.allow_rls_bypass {
-            pool.close().await;
+            shared.pool.close().await;
             return Err(Error::RlsBypass);
         }
-        Ok(RowLevel {
-            pool,
-            transactions_only: self.transactions_only,
-        })
+        Ok(RowLevel { shared })
     }
 }
 
@@ -283,21 +354,22 @@ impl SharedPoolBuilder<SchemaMarker> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidDatabaseName`] for a bad prefix, and connection errors.
+    /// [`Error::InvalidName`] for a bad prefix or extra schema, and connection errors.
     pub async fn build(self) -> Result<SchemaPerTenant> {
-        const RESET: &str = "SELECT set_config('search_path', 'tenantry_no_tenant', false)";
-        debug_assert!(RESET.contains(NO_TENANT_SCHEMA));
-        validate_prefix(&self.prefix)?;
-        let pool = self
-            .pool_options(RESET)
-            .connect_with(self.options.clone())
-            .await?;
+        tenantry_postgres::validate_prefix(&self.prefix)?;
+        for schema in &self.extra_search_path {
+            tenantry_postgres::object_name(
+                "",
+                &tenantry::TenantId::from(0_u64),
+                &tenantry_postgres::DatabaseLocation::Named(schema.clone()),
+            )?;
+        }
+        let shared = self.connect(Mode::Schema).await?;
         Ok(SchemaPerTenant {
-            pool,
-            options: std::sync::Arc::new(self.options),
+            shared,
+            options: Arc::new(self.options),
             prefix: self.prefix,
             extra_search_path: self.extra_search_path,
-            transactions_only: self.transactions_only,
         })
     }
 }

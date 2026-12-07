@@ -20,6 +20,7 @@ futures-util.workspace = true
 serde = { workspace = true, optional = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
 tenantry.workspace = true
+tenantry-postgres.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 tracing.workspace = true

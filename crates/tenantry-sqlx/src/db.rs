@@ -8,17 +8,17 @@ use std::sync::Arc;
 use sqlx::migrate::Migrator;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnection, PgPool, Postgres};
-// `AssertSqlSafe` marks SQL built at runtime. Every such string here splices only identifiers
-// that were validated (`database_name`) and then quoted (`quote_ident`).
+// `AssertSqlSafe` marks SQL built at runtime. Every such string here comes from
+// `tenantry_postgres::sql`, which splices only validated, quoted names.
 use sqlx::{AssertSqlSafe, Transaction};
 use tenantry::{Bootstrapper, BoxError, ContextBuilder, TenancyError, TenantId};
+use tenantry_postgres::sql::{self, TenantSetting};
+use tenantry_postgres::{TenantWithDatabase, object_name, quote_ident};
 use tokio::sync::OnceCell;
 
 use crate::error::{Error, Result};
-use crate::location::{TenantWithDatabase, database_name, quote_ident};
 use crate::pools::{PoolLease, TenantPools};
-use crate::rls::TENANT_SETTING;
-use crate::shared::{RowLevel, SchemaPerTenant};
+use crate::shared::{Mode, RowLevel, SchemaPerTenant, SharedPool, apply};
 
 /// How tenants' data is kept apart. The three strategies of Laravel tenancy, on PostgreSQL:
 ///
@@ -28,8 +28,8 @@ use crate::shared::{RowLevel, SchemaPerTenant};
 /// | [`Schema`](Isolation::Schema) | its own schema in one database | each connection's `search_path` |
 /// | [`RowLevel`](Isolation::RowLevel) | shared tables, a tenant column | PostgreSQL Row-Level Security |
 ///
-/// Application code doesn't change between them: it asks [`TenantDb`] for a connection and gets
-/// one that can only see the current tenant's data.
+/// Application code doesn't change between them: it asks [`TenantDb`] for a connection, a
+/// transaction or a pool, and gets one that can only see the current tenant's data.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Isolation {
@@ -73,7 +73,7 @@ impl Isolation {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidDatabaseName`] if the tenant's database or schema name is invalid.
+    /// [`Error::InvalidName`] if the tenant's database or schema name is invalid.
     pub fn tenant_db<T: TenantWithDatabase + ?Sized>(&self, tenant: &T) -> Result<TenantDb> {
         let target = match self {
             Self::Database(pools) => Target::Database {
@@ -82,17 +82,19 @@ impl Isolation {
                 lease: OnceCell::new(),
             },
             Self::Schema(schemas) => {
-                let schema = database_name(&schemas.prefix, tenant.id(), &tenant.database())?;
-                Target::Schema {
-                    pool: schemas.pool.clone(),
-                    search_path: schemas.search_path(&schema),
-                    schema,
-                    transactions_only: schemas.transactions_only,
+                let schema = object_name(&schemas.prefix, tenant.id(), &tenant.database())?;
+                Target::Shared {
+                    shared: schemas.shared.clone(),
+                    mode: Mode::Schema,
+                    setting: TenantSetting::search_path(&schema, &schemas.extra_search_path),
+                    schema: Some(schema),
                 }
             }
-            Self::RowLevel(row_level) => Target::RowLevel {
-                pool: row_level.pool.clone(),
-                transactions_only: row_level.transactions_only,
+            Self::RowLevel(row_level) => Target::Shared {
+                shared: row_level.shared.clone(),
+                mode: Mode::RowLevel,
+                setting: TenantSetting::tenant_id(tenant.id()),
+                schema: None,
             },
         };
         Ok(TenantDb {
@@ -113,22 +115,18 @@ impl Isolation {
         match self {
             Self::Database(pools) => pools.create_database(tenant).await.map(drop),
             Self::Schema(schemas) => {
-                let schema = database_name(&schemas.prefix, tenant.id(), &tenant.database())?;
-                let exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
-                )
-                .bind(&schema)
-                .fetch_one(&schemas.pool)
-                .await?;
+                let schema = object_name(&schemas.prefix, tenant.id(), &tenant.database())?;
+                let pool = &schemas.shared.pool;
+                let exists: bool = sqlx::query_scalar(sql::SCHEMA_EXISTS)
+                    .bind(&schema)
+                    .fetch_one(pool)
+                    .await?;
                 if exists {
                     return Err(Error::AlreadyExists(schema));
                 }
-                sqlx::query(AssertSqlSafe(format!(
-                    "CREATE SCHEMA {}",
-                    quote_ident(&schema)
-                )))
-                .execute(&schemas.pool)
-                .await?;
+                sqlx::query(AssertSqlSafe(sql::create_schema(&schema)))
+                    .execute(pool)
+                    .await?;
                 tracing::info!(schema, "tenant schema created");
                 Ok(())
             }
@@ -155,13 +153,11 @@ impl Isolation {
         match self {
             Self::Database(pools) => pools.migrate(tenant, migrator).await,
             Self::Schema(schemas) => {
-                let schema = database_name(&schemas.prefix, tenant.id(), &tenant.database())?;
-                let exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
-                )
-                .bind(&schema)
-                .fetch_one(&schemas.pool)
-                .await?;
+                let schema = object_name(&schemas.prefix, tenant.id(), &tenant.database())?;
+                let exists: bool = sqlx::query_scalar(sql::SCHEMA_EXISTS)
+                    .bind(&schema)
+                    .fetch_one(&schemas.shared.pool)
+                    .await?;
                 if !exists {
                     return Err(Error::SchemaMissing(schema));
                 }
@@ -170,14 +166,10 @@ impl Isolation {
                 let pool = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(1)
                     .after_connect(move |conn, _| {
-                        let search_path = Arc::clone(&search_path);
-                        Box::pin(async move {
-                            sqlx::query("SELECT set_config('search_path', $1, false)")
-                                .bind(&*search_path)
-                                .execute(&mut *conn)
-                                .await?;
-                            Ok(())
-                        })
+                        let setting = TenantSetting::SearchPath(search_path.to_string());
+                        Box::pin(
+                            async move { apply(conn, Mode::Schema, Some(&setting), false).await },
+                        )
                     })
                     .connect_with((*schemas.options).clone())
                     .await?;
@@ -202,18 +194,31 @@ impl Isolation {
         match self {
             Self::Database(pools) => pools.drop_database(tenant).await,
             Self::Schema(schemas) => {
-                let schema = database_name(&schemas.prefix, tenant.id(), &tenant.database())?;
-                sqlx::query(AssertSqlSafe(format!(
-                    "DROP SCHEMA IF EXISTS {} CASCADE",
-                    quote_ident(&schema)
-                )))
-                .execute(&schemas.pool)
-                .await?;
+                let schema = object_name(&schemas.prefix, tenant.id(), &tenant.database())?;
+                sqlx::query(AssertSqlSafe(sql::drop_schema(&schema)))
+                    .execute(&schemas.shared.pool)
+                    .await?;
                 tracing::info!(schema, "tenant schema dropped");
                 Ok(())
             }
             Self::RowLevel(_) => Ok(()),
         }
+    }
+}
+
+/// The setting a shared pool's hooks should apply for the task acquiring a connection: the
+/// current tenant's, if the current context holds a [`TenantDb`] for the pool `pool_id`.
+///
+/// Anything else (no tenant scope, a central scope, a context without a `TenantDb`, or a
+/// `TenantDb` for another pool) gives `None`: no tenant.
+pub(crate) fn ambient_setting(pool_id: u64) -> Option<TenantSetting> {
+    let ctx = tenantry::try_current()?;
+    let db = ctx.get::<TenantDb>().ok()?;
+    match &db.inner.target {
+        Target::Shared {
+            shared, setting, ..
+        } if shared.id == pool_id => Some(setting.clone()),
+        _ => None,
     }
 }
 
@@ -257,15 +262,12 @@ enum Target {
         database: String,
         lease: OnceCell<PoolLease>,
     },
-    Schema {
-        pool: PgPool,
-        schema: String,
-        search_path: String,
-        transactions_only: bool,
-    },
-    RowLevel {
-        pool: PgPool,
-        transactions_only: bool,
+    Shared {
+        shared: SharedPool,
+        mode: Mode,
+        setting: TenantSetting,
+        /// The schema, in schema mode (for `Debug`).
+        schema: Option<String>,
     },
 }
 
@@ -296,39 +298,32 @@ impl TenantDb {
     /// Connection errors, [`Error::Exhausted`] if a new tenant pool can't get budget, and
     /// [`Error::TransactionRequired`] for shared pools configured with `transaction_pooler()`.
     pub async fn acquire(&self) -> Result<TenantConnection> {
-        if let Target::Schema {
-            transactions_only: true,
-            ..
-        }
-        | Target::RowLevel {
-            transactions_only: true,
-            ..
-        } = &self.inner.target
-        {
-            return Err(Error::TransactionRequired);
-        }
-        let (conn, lease) = match &self.inner.target {
+        match &self.inner.target {
             Target::Database { .. } => {
                 let lease = self.lease().await?;
-                (lease.pool().acquire().await?, Some(lease.clone()))
+                Ok(TenantConnection {
+                    conn: lease.pool().acquire().await?,
+                    _lease: Some(lease.clone()),
+                })
             }
-            Target::Schema {
-                pool, search_path, ..
+            Target::Shared {
+                shared,
+                mode,
+                setting,
+                ..
             } => {
-                let mut conn = pool.acquire().await?;
-                set(&mut conn, "search_path", search_path, false).await?;
-                (conn, None)
+                if shared.transactions_only {
+                    return Err(Error::TransactionRequired);
+                }
+                let mut conn = shared.pool.acquire().await?;
+                // Inside this tenant's scope the pool's hooks already applied the setting. In
+                // manual mode (no scope, or another tenant's), apply it explicitly.
+                if ambient_setting(shared.id).as_ref() != Some(setting) {
+                    apply(&mut conn, *mode, Some(setting), false).await?;
+                }
+                Ok(TenantConnection { conn, _lease: None })
             }
-            Target::RowLevel { pool, .. } => {
-                let mut conn = pool.acquire().await?;
-                set(&mut conn, TENANT_SETTING, self.inner.tenant.as_str(), false).await?;
-                (conn, None)
-            }
-        };
-        Ok(TenantConnection {
-            conn,
-            _lease: lease,
-        })
+        }
     }
 
     /// Begins a transaction that can only see this tenant's data.
@@ -340,25 +335,56 @@ impl TenantDb {
     ///
     /// Connection errors, and [`Error::Exhausted`] if a new tenant pool can't get budget.
     pub async fn begin(&self) -> Result<TenantTransaction> {
-        let (tx, lease) = match &self.inner.target {
+        match &self.inner.target {
             Target::Database { .. } => {
                 let lease = self.lease().await?;
-                (lease.pool().begin().await?, Some(lease.clone()))
+                Ok(TenantTransaction {
+                    tx: lease.pool().begin().await?,
+                    _lease: Some(lease.clone()),
+                })
             }
-            Target::Schema {
-                pool, search_path, ..
+            Target::Shared {
+                shared,
+                mode,
+                setting,
+                ..
             } => {
-                let mut tx = pool.begin().await?;
-                set(&mut tx, "search_path", search_path, true).await?;
-                (tx, None)
+                let mut tx = shared.pool.begin().await?;
+                apply(&mut tx, *mode, Some(setting), true).await?;
+                Ok(TenantTransaction { tx, _lease: None })
             }
-            Target::RowLevel { pool, .. } => {
-                let mut tx = pool.begin().await?;
-                set(&mut tx, TENANT_SETTING, self.inner.tenant.as_str(), true).await?;
-                (tx, None)
+        }
+    }
+
+    /// A [`PgPool`] for this tenant, for libraries and ORMs that take a pool rather than a
+    /// connection, such as SeaORM (`SqlxPostgresConnector::from_sqlx_postgres_pool`).
+    ///
+    /// - **Database per tenant:** the tenant's own pool. It stays open while this `TenantDb` (or
+    ///   any clone) exists; don't keep the returned pool beyond that.
+    /// - **Schema per tenant and row-level:** the shared, tenant-aware pool. It applies the tenant
+    ///   of the *scope it is used in*, so it must be used inside this tenant's scope; this method
+    ///   checks that it is called there.
+    ///
+    /// # Errors
+    ///
+    /// For shared pools: [`TenancyError::NoTenant`] when not called inside this tenant's scope,
+    /// and [`Error::TransactionRequired`] with `transaction_pooler()`. For database per tenant:
+    /// [`Error::Exhausted`] and connection errors.
+    pub async fn pool(&self) -> Result<PgPool> {
+        match &self.inner.target {
+            Target::Database { .. } => Ok(self.lease().await?.pool().clone()),
+            Target::Shared {
+                shared, setting, ..
+            } => {
+                if shared.transactions_only {
+                    return Err(Error::TransactionRequired);
+                }
+                if ambient_setting(shared.id).as_ref() != Some(setting) {
+                    return Err(TenancyError::NoTenant.into());
+                }
+                Ok(shared.pool.clone())
             }
-        };
-        Ok(TenantTransaction { tx, _lease: lease })
+        }
     }
 
     async fn lease(&self) -> Result<&PoolLease> {
@@ -378,25 +404,17 @@ impl TenantDb {
     }
 }
 
-async fn set(conn: &mut PgConnection, setting: &str, value: &str, local: bool) -> Result<()> {
-    // Bind parameters, not string formatting: the value never becomes SQL.
-    sqlx::query("SELECT set_config($1, $2, $3)")
-        .bind(setting)
-        .bind(value)
-        .bind(local)
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
 impl fmt::Debug for TenantDb {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("TenantDb");
         s.field("tenant", &self.inner.tenant);
         match &self.inner.target {
             Target::Database { database, .. } => s.field("database", database),
-            Target::Schema { schema, .. } => s.field("schema", schema),
-            Target::RowLevel { .. } => s.field("row_level", &true),
+            Target::Shared {
+                schema: Some(schema),
+                ..
+            } => s.field("schema", schema),
+            Target::Shared { .. } => s.field("row_level", &true),
         };
         s.finish()
     }

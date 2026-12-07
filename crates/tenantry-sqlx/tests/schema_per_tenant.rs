@@ -126,3 +126,70 @@ async fn a_failed_migration_drops_the_schema() {
     schemas.pool().close().await;
     common::drop_databases(&admin, &database).await;
 }
+
+/// The bare schema pool follows the tenant scope too, across shared connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bare_pool_follows_the_tenant_scope() {
+    let Some((admin, database, schemas)) = setup().await else {
+        return;
+    };
+    let migrator = common::migrator().await;
+    let tenancy = Tenancy::builder(InMemoryStore::<Hotel>::new())
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(schemas.clone()))
+        .listener_with({
+            let schemas = schemas.clone();
+            move |events| Provisioner::new(schemas, events).migrator(migrator)
+        })
+        .build();
+    let pool = schemas.pool().clone();
+
+    let ids: Vec<String> = (0..6).map(|i| format!("s{i}")).collect();
+    for id in &ids {
+        tenancy.create(hotel(id)).await.unwrap();
+        let (pool, name) = (pool.clone(), format!("{id}-room"));
+        tenancy
+            .run(hotel(id), async move {
+                sqlx::query("INSERT INTO rooms (name) VALUES ($1)")
+                    .bind(name)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut tasks = Vec::new();
+    for id in &ids {
+        for _ in 0..12 {
+            let (tenancy, pool, id) = (tenancy.clone(), pool.clone(), id.clone());
+            tasks.push(tokio::spawn(async move {
+                tenancy
+                    .run(hotel(&id), async {
+                        let rooms: Vec<String> = sqlx::query_scalar("SELECT name FROM rooms")
+                            .fetch_all(&pool)
+                            .await
+                            .unwrap();
+                        assert_eq!(rooms, vec![format!("{id}-room")]);
+                    })
+                    .await
+                    .unwrap();
+            }));
+        }
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    // Outside a scope, unqualified names don't resolve.
+    assert!(
+        sqlx::query("SELECT * FROM rooms")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    drop(tenancy);
+    schemas.pool().close().await;
+    common::drop_databases(&admin, &database).await;
+}

@@ -8,7 +8,7 @@ use tenantry::{BoxError, Events, Listener, TenancyEvent, Tenant, TenantStore};
 
 use crate::db::Isolation;
 use crate::error::Error;
-use crate::location::TenantWithDatabase;
+use tenantry_postgres::TenantWithDatabase;
 
 /// A listener that gives every new tenant its storage, like Laravel tenancy's `CreateDatabase` and
 /// `MigrateDatabase` jobs, but synchronous: when [`Tenancy::create`](tenantry::Tenancy::create)

@@ -6,14 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-// `AssertSqlSafe` marks SQL built at runtime: here only validated, quoted database names.
+// `AssertSqlSafe` marks SQL built at runtime: here only `tenantry_postgres::sql` DDL, which
+// splices validated, quoted database names.
 use sqlx::AssertSqlSafe;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{Error, Result};
-use crate::location::{TenantWithDatabase, database_name, quote_ident, validate_prefix};
+use tenantry_postgres::sql;
+use tenantry_postgres::{DatabaseLocation, TenantWithDatabase, object_name, validate_prefix};
 
 /// How long to wait between checks while waiting for budget or for a pool to drain.
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -126,9 +128,13 @@ impl TenantPools {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidDatabaseName`] if the name would be invalid or too long.
+    /// [`Error::InvalidName`] if the name would be invalid or too long.
     pub fn database_name<T: TenantWithDatabase + ?Sized>(&self, tenant: &T) -> Result<String> {
-        database_name(&self.inner.config.prefix, tenant.id(), &tenant.database())
+        Ok(object_name(
+            &self.inner.config.prefix,
+            tenant.id(),
+            &tenant.database(),
+        )?)
     }
 
     /// Leases the pool of `tenant`'s database, building it if needed.
@@ -236,12 +242,9 @@ impl TenantPools {
         let result = async {
             self.inner.drain(database).await?;
             let admin = self.inner.admin().await?;
-            sqlx::query(AssertSqlSafe(format!(
-                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                quote_ident(database)
-            )))
-            .execute(admin)
-            .await?;
+            sqlx::query(AssertSqlSafe(sql::drop_database(database)))
+                .execute(admin)
+                .await?;
             tracing::info!(database, "tenant database dropped");
             Ok(())
         }
@@ -289,10 +292,10 @@ impl TenantPools {
     /// non-superusers, and database errors.
     pub async fn verify(&self, replicas: u32) -> Result<BudgetReport> {
         let admin = self.inner.admin().await?;
-        let max: String = sqlx::query_scalar("SHOW max_connections")
+        let max: String = sqlx::query_scalar(sql::MAX_CONNECTIONS)
             .fetch_one(admin)
             .await?;
-        let reserved: String = sqlx::query_scalar("SHOW superuser_reserved_connections")
+        let reserved: String = sqlx::query_scalar(sql::SUPERUSER_RESERVED_CONNECTIONS)
             .fetch_one(admin)
             .await?;
         let parse = |s: String| {
@@ -388,7 +391,7 @@ impl Inner {
             options = options.after_connect(move |conn, _meta| {
                 let expected = Arc::clone(&expected);
                 Box::pin(async move {
-                    let actual: String = sqlx::query_scalar("SELECT current_database()")
+                    let actual: String = sqlx::query_scalar(sql::CURRENT_DATABASE)
                         .fetch_one(&mut *conn)
                         .await?;
                     if actual != *expected {
@@ -515,20 +518,15 @@ impl Inner {
 
     async fn create_database(&self, database: &str) -> Result<()> {
         let admin = self.admin().await?;
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
-                .bind(database)
-                .fetch_one(admin)
-                .await?;
+        let exists: bool = sqlx::query_scalar(sql::DATABASE_EXISTS)
+            .bind(database)
+            .fetch_one(admin)
+            .await?;
         if exists {
             return Err(Error::AlreadyExists(database.to_owned()));
         }
-        let mut sql = format!("CREATE DATABASE {}", quote_ident(database));
-        if let Some(template) = &self.config.template {
-            sql.push_str(" TEMPLATE ");
-            sql.push_str(&quote_ident(template));
-        }
-        sqlx::query(AssertSqlSafe(sql)).execute(admin).await?;
+        let ddl = sql::create_database(database, self.config.template.as_deref());
+        sqlx::query(AssertSqlSafe(ddl)).execute(admin).await?;
         tracing::info!(database, "tenant database created");
         Ok(())
     }
@@ -765,7 +763,7 @@ impl TenantPoolsBuilder {
     ///
     /// # Errors
     ///
-    /// [`Error::Config`] for missing or inconsistent settings, [`Error::InvalidDatabaseName`] for
+    /// [`Error::Config`] for missing or inconsistent settings, [`Error::InvalidName`] for
     /// a bad prefix or template name, and [`Error::Sqlx`] for an unparsable admin URL.
     pub fn build(self) -> Result<TenantPools> {
         let admin_options = self
@@ -774,10 +772,10 @@ impl TenantPoolsBuilder {
         let config = self.config;
         validate_prefix(&config.prefix)?;
         if let Some(template) = &config.template {
-            database_name(
+            object_name(
                 "",
                 &tenantry::TenantId::from(0_u64),
-                &crate::DatabaseLocation::Named(template.clone()),
+                &DatabaseLocation::Named(template.clone()),
             )?;
         }
         if config.per_tenant == 0 || config.global_max == 0 {

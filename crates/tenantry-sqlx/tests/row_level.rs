@@ -206,3 +206,160 @@ async fn behind_a_transaction_pooler_only_transactions_are_allowed() {
     row_level.pool().close().await;
     teardown(&admin, &database).await;
 }
+
+/// Any code using the bare pool, here plain sqlx, standing in for an ORM, is isolated by the
+/// tenant scope it runs in. Two connections shared by 8 tenants × 16 concurrent tasks force
+/// tenants to take turns on the same physical connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bare_pool_follows_the_tenant_scope() {
+    let Some((admin, database, _owner, app)) = setup().await else {
+        return;
+    };
+    let row_level = RowLevel::builder(app)
+        .max_connections(2)
+        .build()
+        .await
+        .unwrap();
+    let pool = row_level.pool().clone();
+    let tenancy = Tenancy::builder(InMemoryStore::<Hotel>::new())
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(row_level.clone()))
+        .build();
+
+    let ids: Vec<String> = (0..8).map(|i| format!("h{i}")).collect();
+    for id in &ids {
+        let pool = pool.clone();
+        let name = format!("{id}-room");
+        tenancy
+            .run(hotel(id), async move {
+                sqlx::query("INSERT INTO rooms (name) VALUES ($1)")
+                    .bind(name)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut tasks = Vec::new();
+    for id in &ids {
+        for _ in 0..16 {
+            let (tenancy, pool, id) = (tenancy.clone(), pool.clone(), id.clone());
+            tasks.push(tokio::spawn(async move {
+                tenancy
+                    .run(hotel(&id), async {
+                        for _ in 0..5 {
+                            let rooms: Vec<String> = sqlx::query_scalar("SELECT name FROM rooms")
+                                .fetch_all(&pool)
+                                .await
+                                .unwrap();
+                            assert_eq!(rooms, vec![format!("{id}-room")]);
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+            }));
+        }
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    tenancy
+        .run(hotel("h0"), async {
+            // `tenantry::spawn` carries the tenant into the new task...
+            let carried = tenantry::spawn({
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM rooms")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                }
+            });
+            assert_eq!(carried.await.unwrap(), 1);
+            // ...a plain `tokio::spawn` doesn't, and the pool fails closed: no rows.
+            let plain = tokio::spawn({
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM rooms")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                }
+            });
+            assert_eq!(plain.await.unwrap(), 0);
+            // `TenantDb::pool` works inside the scope.
+            let db = TenantDb::current().unwrap();
+            assert!(db.pool().await.is_ok());
+        })
+        .await
+        .unwrap();
+
+    // Outside any scope: no rows, and `TenantDb::pool` refuses.
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rooms")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let manual = tenantry_sqlx::Isolation::from(row_level.clone())
+        .tenant_db(&hotel("h0"))
+        .unwrap();
+    assert!(matches!(
+        manual.pool().await,
+        Err(Error::Tenancy(tenantry::TenancyError::NoTenant))
+    ));
+    // Manual mode still works through `acquire`, which sets the tenant explicitly.
+    let mut conn = manual.acquire().await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rooms")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    drop(conn);
+
+    drop(tenancy);
+    row_level.pool().close().await;
+    teardown(&admin, &database).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn behind_a_transaction_pooler_the_bare_pool_never_carries_a_tenant() {
+    let Some((admin, database, _owner, app)) = setup().await else {
+        return;
+    };
+    let row_level = RowLevel::builder(app)
+        .transaction_pooler()
+        .build()
+        .await
+        .unwrap();
+    let tenancy = Tenancy::builder(InMemoryStore::<Hotel>::new())
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(row_level.clone()))
+        .build();
+    let pool = row_level.pool().clone();
+
+    tenancy
+        .run(hotel("alpha"), async {
+            let db = TenantDb::current().unwrap();
+            assert!(matches!(db.pool().await, Err(Error::TransactionRequired)));
+            let mut tx = db.begin().await.unwrap();
+            sqlx::query("INSERT INTO rooms (name) VALUES ('101')")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            // Inside the scope, the bare pool still sees nothing: no session-level setting.
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rooms")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        })
+        .await
+        .unwrap();
+
+    drop(tenancy);
+    row_level.pool().close().await;
+    teardown(&admin, &database).await;
+}
