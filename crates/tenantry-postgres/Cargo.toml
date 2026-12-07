@@ -1,0 +1,18 @@
+[package]
+name = "tenantry-postgres"
+description = "Driver-independent PostgreSQL building blocks for tenantry: names, isolation SQL and Row-Level Security"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+# Not `workspace = true`: older Cargo can't turn off default features of an inherited dependency.
+tenantry = { path = "../tenantry", version = "0.0.0", default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true
