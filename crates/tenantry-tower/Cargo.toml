@@ -1,0 +1,31 @@
+[package]
+name = "tenantry-tower"
+description = "Tower middleware that resolves the tenant of each request for tenantry"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+pin-project-lite.workspace = true
+tenantry = { workspace = true, features = ["http"] }
+thiserror.workspace = true
+tower-layer.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+axum = { version = "0.8.4", default-features = false, features = ["tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true
