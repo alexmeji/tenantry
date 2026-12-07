@@ -60,6 +60,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomic-waker"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -77,6 +83,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
  "hyper-util",
  "itoa",
  "matchit",
@@ -583,6 +590,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
 name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -603,10 +616,14 @@ version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
+ "atomic-waker",
  "bytes",
+ "futures-core",
  "http",
  "http-body",
+ "httparse",
  "httpdate",
+ "itoa",
  "pin-project-lite",
  "smallvec",
  "tokio",
@@ -1398,6 +1415,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
+ "thiserror",
  "tokio",
  "url",
 ]
@@ -1551,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -1565,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-axum"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "axum-core",
@@ -1581,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-examples"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1594,6 +1612,7 @@ dependencies = [
  "tenantry",
  "tenantry-axum",
  "tenantry-sqlx",
+ "tenantry-test",
  "tenantry-tower",
  "tokio",
  "tower",
@@ -1603,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-postgres"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "tenantry",
  "thiserror",
@@ -1611,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-sqlx"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -1625,8 +1644,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenantry-test"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "sqlx",
+ "tenantry",
+ "tenantry-sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "tenantry-tower"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
