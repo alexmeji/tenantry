@@ -27,6 +27,7 @@
 
 mod bootstrap;
 mod context;
+pub mod database;
 mod error;
 mod event;
 pub mod fleet;
