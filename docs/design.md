@@ -39,6 +39,19 @@ Small adjustments made while implementing, recorded so this document stays accur
   instead of dedicated error types; `Bootstrapper::bootstrap` reads the tenant from the
   `ContextBuilder` instead of a separate parameter; `Created` carries the tenant and is a blocking
   event; `EndReason::Failed` was dropped (`run` can't know whether a generic output is a failure).
+- **M2:**
+  - Every `Resolution::Found` carries the `Trust` of the source that matched (`Resolved { tenant,
+    trust }`), and `TenantResolver::trust()` reports the lowest trust a resolver can produce. In an
+    `.or()` chain, the authorizer requirement is decided by the lowest link.
+  - The authorizer is required for untrusted resolvers in every build, not only `release`. The
+    opt-out is explicit: `.allow_untrusted_resolution()`.
+  - `JwtClaimResolver` became `BearerTokenResolver` with a user-implemented `TokenVerifier`. It
+    covers JWTs and opaque tokens alike, and keeps a crypto library out of the core.
+  - Deferred to a later milestone: the ready-made `jsonwebtoken` verifier and the `.cached(ttl)`
+    resolver combinator.
+  - `CentralOnlyLayer` takes an explicit list of central hosts, like Laravel tenancy's `central_domains`.
+  - Tenancy ends (the `Ended` event) when the response headers are ready. A streaming body keeps
+    the context alive and in scope until it finishes.
 
 ---
 
@@ -372,17 +385,19 @@ event listeners, registered at runtime), an internal "erased" trait returns
 ### 5.2 Resolution (identification)
 
 ```rust
+pub struct Resolved<T> { pub tenant: T, pub trust: Trust }
+
 pub enum Resolution<T> {
-    /// This resolver identified the tenant.
-    Found(T),
+    /// This resolver identified the tenant (and says how much to trust that).
+    Found(Resolved<T>),
     /// This resolver does not apply to the request (e.g. no header present, central domain).
     Skip,
 }
 
-pub trait TenantResolver<Req>: Send + Sync + 'static {
+pub trait TenantResolver<Req: ?Sized>: Send + Sync + 'static {
     type Tenant: Tenant;
-    /// Where the identifier came from. Drives the authorization requirement (§9.2).
-    const TRUST: Trust;
+    /// The lowest trust this resolver can produce. Drives the authorization requirement (§9.2).
+    fn trust(&self) -> Trust;
 
     fn resolve(&self, req: &Req)
         -> impl Future<Output = Result<Resolution<Self::Tenant>, ResolveError>> + Send;
@@ -409,7 +424,7 @@ DomainResolver::new(store)                         // exact Host → tenant_doma
 SubdomainResolver::new(store, ["example.com"])     // {id}.example.com          (Trust::Routing)
 HeaderResolver::new(store, "x-tenant")             //                           (Trust::Untrusted)
 PathResolver::new(store, "/t/{tenant}")            // configurable pattern      (Trust::Untrusted)
-JwtClaimResolver::new(store, verifier, "tid")      // claim of a VERIFIED JWT   (Trust::Verified)
+BearerTokenResolver::new(store, verifier)          // VERIFIED bearer token     (Trust::Verified)
 ```
 
 Combinators:
@@ -421,7 +436,7 @@ let resolver = DomainResolver::new(store.clone())
 
 // Defense in depth: the token's tenant MUST match the subdomain's tenant.
 let api_resolver = SubdomainResolver::new(store.clone(), ["api.example.com"])
-    .must_match(JwtClaimResolver::new(store.clone(), verifier, "tid"));
+    .must_match(BearerTokenResolver::new(store.clone(), verifier));
 ```
 
 `must_match` is new compared with Laravel tenancy and with the crates analysed: it stops a valid token for
@@ -431,8 +446,9 @@ tenant A from being used against `b.example.com`.
 `:authority`, and rejects duplicate Host headers or a Host that differs from the authority.
 `X-Forwarded-Host` is read only with an explicit `HostSource::trusted_proxy(...)`.
 
-`JwtClaimResolver` **never decodes an unverified token**. It takes an `impl JwtVerifier`, a
-one-method trait. The `jwt-jsonwebtoken` feature provides a ready-made one.
+`BearerTokenResolver` **never decodes an unverified token**. It takes an `impl TokenVerifier`, a
+one-method trait that verifies the token and returns its tenant. A ready-made `jsonwebtoken`
+verifier is planned behind a feature.
 
 ### 5.3 Tenant context
 
@@ -869,10 +885,10 @@ report.succeeded(); report.failed(); // Vec<(TenantId, Error)>, per-tenant durat
 ### 9.2 Tenant authorization
 
 ```rust
-pub trait Authorizer<Req>: Send + Sync + 'static {
+pub trait Authorizer<Req: ?Sized>: Send + Sync + 'static {
     /// Is the caller of `req` allowed to act as `tenant`? Runs before bootstrap.
-    fn authorize(&self, req: &Req, tenant: &dyn AnyTenant)
-        -> impl Future<Output = Result<(), Forbidden>> + Send;
+    fn authorize(&self, req: &Req, tenant: &dyn AnyTenant, trust: Trust)
+        -> impl Future<Output = Result<(), BoxError>> + Send;
 }
 ```
 

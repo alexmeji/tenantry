@@ -24,5 +24,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Lifecycle events (`TenancyEvent`) and `Listener`, with an explicit error policy for blocking
     events.
   - `TenantStore` and `InMemoryStore`.
-- `core_only` example.
-- CI: rustfmt, clippy, tests on Linux and macOS, docs, MSRV 1.94.
+- Request resolution in the core (`tenantry::resolve`):
+  - `TenantResolver`, with results carrying a `Trust` level (`Untrusted`, `Routing`, `Verified`).
+  - Combinators `or` (fallback) and `must_match` (two sources must agree).
+  - `Authorizer`, which decides whether a caller may act as the resolved tenant.
+  - HTTP resolvers (feature `http`, on by default): `DomainResolver`, `SubdomainResolver`,
+    `HeaderResolver`, `PathResolver`, and `BearerTokenResolver` with a user-supplied
+    `TokenVerifier`.
+  - `HostSource`, which rejects ambiguous hosts (duplicate `Host`, `Host` vs authority mismatch)
+    and reads `X-Forwarded-Host` only when explicitly trusted.
+- `tenantry-tower` crate:
+  - `TenancyLayer`, which resolves, authorizes, initializes and runs each request as its tenant.
+    It fails closed with `404`, and an unknown tenant looks the same as a forbidden one. A resolver
+    that can pick the tenant from client input is refused without an authorizer.
+  - `TenantBody`, which keeps streaming response bodies inside the tenant scope.
+  - `CentralOnlyLayer`, which keeps central routes off tenant domains.
+- Examples: `core_only` and `tower_hello`.
+- CI: rustfmt, clippy, tests on Linux and macOS, docs, MSRV 1.94, and the core built without
+  default features.
