@@ -1564,6 +1564,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenantry-axum"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "axum-core",
+ "http",
+ "http-body-util",
+ "tenantry",
+ "tenantry-sqlx",
+ "tenantry-tower",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "tenantry-examples"
 version = "0.0.0"
 dependencies = [
@@ -1573,8 +1589,10 @@ dependencies = [
  "http-body-util",
  "sea-orm",
  "serde",
+ "serde_json",
  "sqlx",
  "tenantry",
+ "tenantry-axum",
  "tenantry-sqlx",
  "tenantry-tower",
  "tokio",

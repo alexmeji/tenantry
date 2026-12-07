@@ -1,0 +1,32 @@
+[package]
+name = "tenantry-axum"
+description = "Axum extractors for tenantry: the current tenant and its database"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["sqlx"]
+## The `Db` extractor (the current tenant's `tenantry_sqlx::TenantDb`).
+sqlx = ["dep:tenantry-sqlx"]
+
+[dependencies]
+axum-core = "0.5.2"
+http.workspace = true
+tenantry = { workspace = true, features = ["http"] }
+tenantry-sqlx = { workspace = true, optional = true }
+tracing.workspace = true
+
+[dev-dependencies]
+axum = { version = "0.8.4", default-features = false, features = ["tokio"] }
+http-body-util.workspace = true
+tenantry-tower.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

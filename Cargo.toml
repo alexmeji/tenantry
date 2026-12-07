@@ -12,6 +12,7 @@ categories = ["database", "web-programming", "asynchronous"]
 
 [workspace.dependencies]
 tenantry = { path = "crates/tenantry", version = "0.0.0" }
+tenantry-axum = { path = "crates/tenantry-axum", version = "0.0.0" }
 tenantry-postgres = { path = "crates/tenantry-postgres", version = "0.0.0" }
 tenantry-sqlx = { path = "crates/tenantry-sqlx", version = "0.0.0" }
 tenantry-tower = { path = "crates/tenantry-tower", version = "0.0.0" }
