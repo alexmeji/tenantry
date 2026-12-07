@@ -102,6 +102,18 @@ Small adjustments made while implementing, recorded so this document stays accur
   - Reporting which migrations a run applied is best effort when two processes migrate the
     same tenant at once: both may report the same versions. The database state is still correct,
     because sqlx's advisory lock serializes them (tested).
+- **M5:**
+  - `IsolationHarness` takes an `Isolation`, so it covers all three strategies; there is no
+    SQLite mode, since CI runs PostgreSQL. Assertions panic like `assert!`, with a message that
+    names the leaking tenants.
+  - `assert_isolated` also fails when the writer can't see its own write: a `read` that ignores
+    the write would otherwise pass vacuously.
+  - `assert_no_crosstalk` also runs tasks *without* a tenant on the shared pool, as code that kept
+    a pool beyond its scope would. A mutation test showed this case was otherwise untested: with
+    `after_release` not clearing the tenant, every other check still passed.
+  - `HttpIsolationAudit` (walking routes with another tenant's credentials) is deferred.
+  - The README carries the quickstart; `examples/quickstart.rs` holds the same code, and CI
+    compiles it.
 
 ---
 
@@ -986,36 +998,33 @@ the API won't break.
 
 ## 10. Isolation harness (`tenantry-test`)
 
-Published so users can use it in their own tests:
+Published so users can check their own code:
 
 ```rust
 #[tokio::test]
 async fn bookings_are_isolated() {
-    let h = IsolationHarness::postgres(env!("DATABASE_URL"))   // or ::sqlite() for fast tests
+    let h = IsolationHarness::builder(isolation)   // any of the three strategies
         .tenants(3)
-        .migrations(&TENANT_MIGRATIONS)
-        .build().await;
+        .migrator(&TENANT_MIGRATIONS)
+        .build().await?;
 
-    // 1. What one tenant writes, no other tenant can read (write as A, read as B and C).
-    h.assert_isolated(
-        |_| async { sqlx::query("INSERT INTO bookings ...").execute(&TenantDb::current()?).await },
-        |_| async { sqlx::query_scalar("SELECT count(*) FROM bookings").fetch_one(&TenantDb::current()?).await },
-    ).await;
+    // 1. Each tenant in turn writes; it must see its write, and no other tenant may.
+    h.assert_isolated(|_| add_booking(), |_| count_bookings()).await;
 
-    // 2. Without a tenant, it fails (it does not read the central DB).
-    h.assert_fails_without_tenant(|| my_service::list_bookings()).await;
+    // 2. Without a tenant (no scope, or the central scope), the code must fail.
+    h.assert_fails_without_tenant(count_bookings).await;
 
-    // 3. Concurrency: 1,000 interleaved tasks from different tenants; each checks that
-    //    current() and current_database() are its own at every .await.
-    h.assert_no_crosstalk(|ctx| my_service::list_bookings()).await;
+    // 3. Concurrency: interleaved tasks of every tenant check, before and after the code and in a
+    //    spawned child, that current() and their connection's database, search_path and RLS
+    //    setting are their own; tenant-less tasks on a shared pool must get no tenant.
+    h.assert_no_crosstalk(100, |_| async { count_bookings().await.map(drop) }).await;
+
+    h.cleanup().await?;
 }
-
-// For HTTP apps (Tower): walk routes, request as tenant A with B's credentials, and check
-// for 404/403 without tenant A ever being initialized (inspired by TenantIsolationAudit).
-let report = HttpIsolationAudit::new(app, &h).routes(["/bookings", "/guests/{id}"]).run().await;
 ```
 
-The harness tests itself in CI against a real Postgres.
+The harness tests itself in CI against a real Postgres, including code that leaks (a table every
+tenant shares, a table without an RLS policy), which it must report.
 
 ---
 
@@ -1139,7 +1148,7 @@ with `tenantry::current()`.
 | M2 | HTTP resolvers + combinators + `Authorizer`, `tenantry-tower` (incl. `TenantBody`) | `examples/tower_hello.rs` |
 | M3 | `tenantry-sqlx`: three isolation strategies (database, schema, row-level with RLS), `TenantPools` (budget, LRU, single-flight, leases), `TenantDb`, `PgTenantStore`, provisioning and per-tenant migrations | `examples/axum_sqlx.rs` |
 | M4 | Migrations, `for_each_tenant`, `TenantEnvelope`/`run_job`, `tenantry-axum` | `examples/fleet.rs`, `examples/jobs.rs` |
-| M5 | `tenantry-test`, README (5-minute quickstart), CHANGELOG, publish 0.1.0 | `examples/isolation_tests.rs` |
+| M5 | `tenantry-test`, README (5-minute quickstart), CHANGELOG, 0.1.0 ready to publish | `examples/isolation_tests.rs` |
 
 Each milestone closes with a note in `docs/journal/`.
 

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+First release, 0.1.0, prepared but not yet published.
+
 ### Added
 
 - Design document (`docs/design.md`).
@@ -76,10 +78,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dispatches `Migrated`.
 - `tenantry-axum` crate: the `CurrentTenant<T>` extractor (also as `Option<CurrentTenant<T>>`) and
   the `Db` extractor. Both fail closed with `404`, and wiring mistakes give `500`.
+- `tenantry-test` crate: `IsolationHarness` creates throwaway tenants on any isolation strategy and
+  checks application code with `assert_isolated`, `assert_fails_without_tenant` and
+  `assert_no_crosstalk` (including tasks that keep a shared pool beyond their tenant scope).
+- `tenantry-sqlx`: `Isolation::name` and `MigratorRef::get` are public.
 - Core: optional `serde` feature for `TenantId`; deserializing validates.
 - `docker-compose.yml` with PostgreSQL 17 for the integration tests, which CI now runs.
 - Examples: `core_only`, `tower_hello`, `axum_sqlx` (one app on all three isolation strategies),
   `seaorm` (SeaORM on all three, with no ORM-specific integration), `fleet` (migrating and running code
-  for every tenant), and `jobs` (a queue with tenant envelopes).
+  for every tenant), `jobs` (a queue with tenant envelopes), `isolation_tests` (the harness on
+  application code), and `quickstart` (the README's code).
 - CI: rustfmt, clippy, tests on Linux (with PostgreSQL) and macOS, docs, MSRV 1.94, and the core
   built without default features.
