@@ -23,12 +23,22 @@ path = "axum_sqlx.rs"
 name = "seaorm"
 path = "seaorm.rs"
 
+[[bin]]
+name = "fleet"
+path = "fleet.rs"
+
+[[bin]]
+name = "jobs"
+path = "jobs.rs"
+
 [dependencies]
 axum = { version = "0.8.4", default-features = false, features = ["tokio"] }
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+tenantry-axum.workspace = true
 tenantry-sqlx.workspace = true
+serde_json = "1.0.140"
 tenantry-tower.workspace = true
 sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio", "macros"] }
 serde = { workspace = true, features = ["derive"] }

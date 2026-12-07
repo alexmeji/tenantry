@@ -74,6 +74,8 @@ jobs:
           cargo run -p tenantry-examples --bin seaorm -- database
           cargo run -p tenantry-examples --bin seaorm -- schema
           cargo run -p tenantry-examples --bin seaorm -- row-level
+          cargo run -p tenantry-examples --bin fleet
+          cargo run -p tenantry-examples --bin jobs
 
   test-macos:
     name: test (macos, no database)

@@ -38,8 +38,9 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Executor as _};
 use tenantry::resolve::http::SubdomainResolver;
 use tenantry::{BoxError, Tenancy, Tenant, TenantId};
+use tenantry_axum::{CurrentTenant, Db};
 use tenantry_sqlx::{
-    Isolation, PgTenantStore, Provisioner, RowLevel, SchemaPerTenant, SqlxBootstrapper, TenantDb,
+    Isolation, PgTenantStore, Provisioner, RowLevel, SchemaPerTenant, SqlxBootstrapper,
     TenantPools, TenantWithDatabase, rls,
 };
 use tenantry_tower::TenancyLayer;
@@ -73,9 +74,8 @@ fn internal(err: impl std::fmt::Display) -> HandlerError {
     (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
 }
 
-async fn list_rooms() -> Result<String, HandlerError> {
-    let hotel = tenantry::current_tenant::<Hotel>().map_err(internal)?;
-    let db = TenantDb::current().map_err(internal)?;
+// The extractors hand each handler the tenant and its database; both fail closed.
+async fn list_rooms(hotel: CurrentTenant<Hotel>, Db(db): Db) -> Result<String, HandlerError> {
     let mut conn = db.acquire().await.map_err(internal)?;
     let rooms: Vec<String> = sqlx::query_scalar("SELECT name FROM rooms ORDER BY id")
         .fetch_all(&mut *conn)
@@ -84,8 +84,7 @@ async fn list_rooms() -> Result<String, HandlerError> {
     Ok(format!("{}: rooms {rooms:?}", hotel.name))
 }
 
-async fn add_room(name: String) -> Result<StatusCode, HandlerError> {
-    let db = TenantDb::current().map_err(internal)?;
+async fn add_room(Db(db): Db, name: String) -> Result<StatusCode, HandlerError> {
     let mut tx = db.begin().await.map_err(internal)?;
     sqlx::query("INSERT INTO rooms (name) VALUES ($1)")
         .bind(name)
