@@ -15,14 +15,21 @@ path = "core_only.rs"
 name = "tower_hello"
 path = "tower_hello.rs"
 
+[[bin]]
+name = "axum_sqlx"
+path = "axum_sqlx.rs"
+
 [dependencies]
 axum = { version = "0.8.4", default-features = false, features = ["tokio"] }
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+tenantry-sqlx.workspace = true
 tenantry-tower.workspace = true
+serde = { workspace = true, features = ["derive"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
 tower = { workspace = true, features = ["util"] }
-tenantry.workspace = true
+tenantry = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.19", features = ["fmt", "env-filter"] }
