@@ -59,10 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     removes it again if any step fails.
   - `PgTenantStore`: tenants as JSON in the central database, domains in their own table, and
     keyset-paginated iteration.
+- `tenantry-postgres` crate: the driver-independent part of PostgreSQL tenancy. It holds
+  tenant database and schema names (validation and quoting), the SQL of each isolation strategy,
+  and Row-Level Security policy generation and auditing.
+- `tenantry-sqlx`: shared pools (`SchemaPerTenant`, `RowLevel`) are tenant-aware. Any code using
+  the pool inside a tenant scope gets that tenant's connections, and connections without a tenant
+  outside one. `TenantDb::pool()` hands a tenant's pool to libraries and ORMs such as SeaORM.
 - Core: `TenancyBuilder::listener_with` and `Events`, for listeners that dispatch events.
 - Core: optional `serde` feature for `TenantId`; deserializing validates.
 - `docker-compose.yml` with PostgreSQL 17 for the integration tests, which CI now runs.
-- Examples: `core_only`, `tower_hello`, and `axum_sqlx`, which runs one app on all three
-  isolation strategies.
+- Examples: `core_only`, `tower_hello`, `axum_sqlx` (one app on all three isolation strategies),
+  and `seaorm` (SeaORM on all three, with no ORM-specific integration).
 - CI: rustfmt, clippy, tests on Linux (with PostgreSQL) and macOS, docs, MSRV 1.94, and the core
   built without default features.

@@ -11,6 +11,9 @@ Row-Level Security).
 
 - **Fail-closed.** No resolved tenant means the operation fails. There is no "default" database
   to fall back to.
+- **ORM-agnostic isolation.** Tenants are kept apart at the connection level (database,
+  `search_path`, or Row-Level Security), so sqlx, SeaORM or raw SQL are isolated alike, with no
+  ORM plugin.
 - **Framework-agnostic core.** A Tower layer makes it work with Axum, Tonic and anything else built
   on Tower.
 - **Adding tenancy shouldn't force a rewrite.** Inspired by the developer experience of

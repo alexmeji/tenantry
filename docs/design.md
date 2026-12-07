@@ -73,6 +73,15 @@ Small adjustments made while implementing, recorded so this document stays accur
     optional `serde` feature for `TenantId`, where deserializing validates.
   - Provisioning is a `Provisioner` listener (create, migrate, and remove on failure), not a
     `provision().then(migrate)` builder. Seeding is left to the application's own listener.
+- **M4 (in progress):**
+  - New crate `tenantry-postgres`, which holds the driver-independent part of `tenantry-sqlx`: name
+    validation and quoting, the SQL of each strategy, RLS policy generation and the audit query.
+    `InvalidDatabaseName` became `InvalidName`, and `rls::policy_sql` returns `InvalidName`.
+  - Shared pools are tenant-aware: their hooks apply the tenant of the acquiring task (§7.4).
+    `TenantDb::pool()` hands out a pool for libraries and ORMs. SeaORM works with no
+    integration code, shown by `examples/seaorm.rs`.
+  - The `sqlite` and `metrics` features of `tenantry-sqlx` are dropped for v0.1. SQLite isn't
+    needed for tests now that CI runs PostgreSQL.
 
 ---
 
@@ -292,7 +301,8 @@ That is the gap.
 tenantry/
 ├── crates/
 │   ├── tenantry/          # core: types, traits, context, lifecycle, events, jobs
-│   ├── tenantry-sqlx/     # pools, provisioning, migrations (Postgres; SQLite for tests)
+│   ├── tenantry-postgres/ # driver-independent: names, isolation SQL, RLS policies and audit
+│   ├── tenantry-sqlx/     # sqlx adapter: pools, TenantDb, provisioning, migrations, store
 │   ├── tenantry-tower/    # Layer/Service: resolves the tenant per request
 │   ├── tenantry-axum/     # Axum extractors and ergonomics
 │   └── tenantry-test/     # isolation harness (published)
@@ -304,7 +314,8 @@ tenantry/
 | Crate | Features | Default |
 |---|---|---|
 | `tenantry` | `http` (resolvers over `http::request::Parts`), `jwt` (claim resolver with a user-supplied verifier), `jwt-jsonwebtoken` (ready-made verifier using `jsonwebtoken`), `cache` (TTL-cached resolver via `moka`), `serde`, `uuid` | `http`, `serde` |
-| `tenantry-sqlx` | `postgres`, `sqlite`, `migrate`, `provision`, `metrics` | `postgres`, `migrate`, `provision` |
+| `tenantry-postgres` | — (no driver) | — |
+| `tenantry-sqlx` | `store` (`PgTenantStore`) | `store` |
 | `tenantry-tower` | — (depends on `tenantry/http`) | — |
 | `tenantry-axum` | `sqlx` (the `TenantDb` extractor) | `sqlx` |
 
@@ -821,10 +832,21 @@ An extra check, on by default: when a tenant connection is opened in database-pe
 | Migrations | per tenant | per tenant, inside the schema | once, centrally |
 | Deprovisioning | drain the pool, `DROP DATABASE … WITH (FORCE)` | `DROP SCHEMA … CASCADE` | the application's (FK cascades) |
 
-**Shared-pool hygiene.** In both shared modes, `acquire()` sets the tenant on the connection
-(`set_config` with bind parameters, never string formatting), and an `after_release` hook resets
-it before the connection goes back to the pool. If the reset fails, the connection is closed
-instead of reused. `begin()` scopes the setting to the transaction (`SET LOCAL` semantics), so
+**Tenant-aware shared pools.** In both shared modes the pool itself applies the tenant. sqlx runs
+its pool hooks inside the future of the task that acquires a connection, so they can read that
+task's tenant context:
+
+- `after_connect` (new connections) and `before_acquire` (idle ones) set the tenant of the current
+  scope, using `set_config` with bind parameters, never string formatting;
+- `after_release` clears it before the connection goes back to the pool. If clearing fails, the
+  connection is closed instead of reused.
+
+Idle connections therefore never carry a tenant, and a task without one, such as a plain
+`tokio::spawn` that didn't propagate the context, gets a connection with none: it fails closed,
+and never gets the wrong tenant. Anything that takes a `PgPool` (plain sqlx, SeaORM, other
+libraries) is isolated inside a tenant scope with no integration code. `TenantDb::pool()` hands
+that pool out, and refuses outside the tenant's own scope. `TenantDb::acquire()` also applies the
+setting explicitly when it's used outside the scope (manual mode). `begin()` scopes the setting to the transaction (`SET LOCAL` semantics), so
 PostgreSQL discards it at commit or rollback. A connection with no tenant has:
 
 - in schema mode, `search_path` = a schema that doesn't exist, so an unqualified table name fails
@@ -846,7 +868,22 @@ PostgreSQL Row-Level Security moves the rule into the database:
 **Transaction-mode poolers.** PgBouncer (`pool_mode = transaction`), RDS Proxy and similar may run
 consecutive statements of one client connection on different server connections, so a setting on
 a bare connection is unsafe there. `transaction_pooler()` makes `acquire()` fail with
-`TransactionRequired`; tenant work goes through `begin()`.
+`TransactionRequired`; tenant work goes through `begin()`. In that mode the pool hooks never set a
+tenant, and `TenantDb::pool()` also fails, so an ORM can't be handed a pool that only looks
+isolated.
+
+**ORM independence.** Isolation is a property of the connection, not of the query layer, so no
+ORM needs a plugin. The design has three layers:
+
+1. **`tenantry-postgres`:** the SQL and name rules, with no driver.
+2. **Driver adapters, as separate crates:** `tenantry-sqlx` today. It also covers SeaORM, which
+   runs on sqlx 0.9 and accepts our pool through `SqlxPostgresConnector::from_sqlx_postgres_pool`.
+   Adapters for tokio-postgres or Diesel can come later, and they'd execute the same SQL.
+3. **Optional ORM ergonomics:** never the security boundary.
+
+We rejected per-ORM feature flags. They would reimplement isolation once per ORM, which is how
+Laravel tenancy's query scopes ended up with gaps. They would also tie one crate to every ORM's major
+versions.
 
 **Limits of schema mode.** It stops code that forgets the tenant. It doesn't stop code that names
 another tenant's schema explicitly, since all tenants share one role. Per-tenant roles are the
