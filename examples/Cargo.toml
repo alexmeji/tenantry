@@ -1,0 +1,21 @@
+[package]
+name = "tenantry-examples"
+description = "Runnable examples for tenantry"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "core_only"
+path = "core_only.rs"
+
+[dependencies]
+tenantry.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3.19", features = ["fmt", "env-filter"] }
+
+[lints]
+workspace = true
