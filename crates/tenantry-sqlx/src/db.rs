@@ -60,7 +60,9 @@ impl From<RowLevel> for Isolation {
 }
 
 impl Isolation {
-    fn name(&self) -> &'static str {
+    /// The strategy's name: `database-per-tenant`, `schema-per-tenant` or `row-level`.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
         match self {
             Self::Database(_) => "database-per-tenant",
             Self::Schema(_) => "schema-per-tenant",
