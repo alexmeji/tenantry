@@ -1,0 +1,34 @@
+[package]
+name = "tenantry-sqlx"
+description = "Per-tenant PostgreSQL pools, provisioning and migrations for tenantry, on sqlx"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["store"]
+## `PgTenantStore`: tenants stored as JSON in the central database.
+store = ["dep:serde", "sqlx/json", "tenantry/serde"]
+
+[dependencies]
+futures-core.workspace = true
+futures-util.workspace = true
+serde = { workspace = true, optional = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
+tenantry.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+tenantry = { workspace = true, features = ["serde"] }
+futures-util.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
