@@ -13,12 +13,15 @@ categories.workspace = true
 default = ["http"]
 ## Resolvers for HTTP requests (`http::request::Parts`).
 http = ["dep:http"]
+## `Serialize`/`Deserialize` for `TenantId` (deserializing validates).
+serde = ["dep:serde"]
 
 [dependencies]
 http = { workspace = true, optional = true }
 futures-core.workspace = true
 futures-util.workspace = true
 pin-project-lite.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 tracing.workspace = true

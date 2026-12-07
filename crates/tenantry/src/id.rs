@@ -159,6 +159,23 @@ impl fmt::Display for InvalidReason {
     }
 }
 
+#[cfg(feature = "serde")]
+impl serde::Serialize for TenantId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Deserializing validates, exactly like [`TenantId::new`]: an id read from a database or a
+/// payload gets no shortcut around the rules.
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for TenantId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::try_from(s).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

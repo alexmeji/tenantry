@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt as _;
 use tracing::Instrument as _;
@@ -345,7 +345,13 @@ impl<S: TenantStore> Drop for EndGuard<S> {
 pub struct TenancyBuilder<S> {
     store: S,
     bootstrappers: Vec<Box<dyn DynBootstrapper>>,
-    listeners: Vec<Box<dyn DynListener>>,
+    listeners: Vec<ListenerSpec<S>>,
+}
+
+/// A listener, or a function that builds one once the [`Events`] handle exists.
+enum ListenerSpec<S> {
+    Ready(Box<dyn DynListener>),
+    Deferred(Box<dyn FnOnce(Events<S>) -> Box<dyn DynListener> + Send>),
 }
 
 impl<S: TenantStore> TenancyBuilder<S> {
@@ -359,19 +365,89 @@ impl<S: TenantStore> TenancyBuilder<S> {
     /// Adds a listener. Listeners are called in the order they are added.
     #[must_use]
     pub fn listener(mut self, listener: impl Listener) -> Self {
-        self.listeners.push(Box::new(listener));
+        self.listeners.push(ListenerSpec::Ready(Box::new(listener)));
+        self
+    }
+
+    /// Adds a listener that dispatches events of its own, such as an integration that provisions
+    /// a database on `Created` and then reports `DatabaseCreated`.
+    ///
+    /// A listener is built before the `Tenancy` it belongs to, so it can't hold a `Tenancy`. Instead
+    /// `make` receives an [`Events`] handle, which dispatches through the `Tenancy` once it exists.
+    #[must_use]
+    pub fn listener_with<L, F>(mut self, make: F) -> Self
+    where
+        L: Listener,
+        F: FnOnce(Events<S>) -> L + Send + 'static,
+    {
+        self.listeners
+            .push(ListenerSpec::Deferred(Box::new(move |events| {
+                Box::new(make(events)) as Box<dyn DynListener>
+            })));
         self
     }
 
     /// Builds the `Tenancy`.
     #[must_use]
     pub fn build(self) -> Tenancy<S> {
-        Tenancy {
-            inner: Arc::new(Inner {
-                store: self.store,
-                bootstrappers: self.bootstrappers,
-                listeners: self.listeners,
-            }),
+        // `new_cyclic` hands us a `Weak` pointer to the `Inner` being built, so deferred listeners
+        // can point back at it without creating a reference cycle (which would leak memory).
+        let inner = Arc::new_cyclic(|weak| Inner {
+            store: self.store,
+            bootstrappers: self.bootstrappers,
+            listeners: self
+                .listeners
+                .into_iter()
+                .map(|spec| match spec {
+                    ListenerSpec::Ready(listener) => listener,
+                    ListenerSpec::Deferred(make) => make(Events {
+                        inner: Weak::clone(weak),
+                    }),
+                })
+                .collect(),
+        });
+        Tenancy { inner }
+    }
+}
+
+/// A handle for dispatching [`TenancyEvent`]s from inside a listener. See
+/// [`TenancyBuilder::listener_with`].
+pub struct Events<S> {
+    inner: Weak<Inner<S>>,
+}
+
+impl<S> Clone for Events<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Weak::clone(&self.inner),
+        }
+    }
+}
+
+impl<S> fmt::Debug for Events<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Events").finish_non_exhaustive()
+    }
+}
+
+impl<S: TenantStore> Events<S> {
+    /// The `Tenancy` this handle belongs to, or `None` if it has been dropped (or isn't built
+    /// yet).
+    #[must_use]
+    pub fn tenancy(&self) -> Option<Tenancy<S>> {
+        self.inner.upgrade().map(|inner| Tenancy { inner })
+    }
+
+    /// Dispatches `event`, with the same rules as [`Tenancy::dispatch`]. Does nothing if the
+    /// `Tenancy` has been dropped.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Tenancy::dispatch`].
+    pub async fn dispatch(&self, event: &TenancyEvent<'_>) -> Result<(), TenancyError> {
+        match self.inner.upgrade() {
+            Some(inner) => Tenancy { inner }.dispatch(event).await,
+            None => Ok(()),
         }
     }
 }
