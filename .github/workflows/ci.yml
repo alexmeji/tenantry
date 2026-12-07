@@ -62,6 +62,8 @@ jobs:
         run: cargo check -p tenantry --no-default-features
       - name: tenantry-sqlx without default features
         run: cargo check -p tenantry-sqlx --no-default-features
+      - name: tenantry-postgres without default features
+        run: cargo check -p tenantry-postgres --no-default-features
       - name: Run examples
         run: |
           cargo run -p tenantry-examples --bin core_only
@@ -69,6 +71,9 @@ jobs:
           cargo run -p tenantry-examples --bin axum_sqlx -- database
           cargo run -p tenantry-examples --bin axum_sqlx -- schema
           cargo run -p tenantry-examples --bin axum_sqlx -- row-level
+          cargo run -p tenantry-examples --bin seaorm -- database
+          cargo run -p tenantry-examples --bin seaorm -- schema
+          cargo run -p tenantry-examples --bin seaorm -- row-level
 
   test-macos:
     name: test (macos, no database)

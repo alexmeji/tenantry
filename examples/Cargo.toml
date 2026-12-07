@@ -19,6 +19,10 @@ path = "tower_hello.rs"
 name = "axum_sqlx"
 path = "axum_sqlx.rs"
 
+[[bin]]
+name = "seaorm"
+path = "seaorm.rs"
+
 [dependencies]
 axum = { version = "0.8.4", default-features = false, features = ["tokio"] }
 futures-util.workspace = true
@@ -26,6 +30,7 @@ http.workspace = true
 http-body-util.workspace = true
 tenantry-sqlx.workspace = true
 tenantry-tower.workspace = true
+sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio", "macros"] }
 serde = { workspace = true, features = ["derive"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
 tower = { workspace = true, features = ["util"] }
