@@ -1,0 +1,1039 @@
+# tenantry — Design Document (Phase 0)
+
+> Status: **draft, pending approval**. Nothing described here is implemented yet.
+> Date: 2026-12-07
+
+---
+
+## 0. One-page summary
+
+- **Name:** `tenantry` is **available** on crates.io, as are `tenantry-sqlx`, `tenantry-tower`,
+  `tenantry-axum` and `tenantry-test` (checked 2026-12-07 against the crates.io API). `tenantly`
+  is also available as a fallback. Recommendation: **publish `0.0.0` placeholders for all five
+  crates as soon as this design is approved**, to reserve the names.
+- **Thesis:** rustango has the best pool layer of the existing options, but it is tied to its
+  framework and does not carry the tenant into spawned tasks or jobs. The only framework-independent
+  competitor (`tenancy` 0.1.0) already ports the Laravel tenancy model, but it falls short where
+  production matters:
+  - There is no global connection limit and no pool eviction.
+  - The context is lost across `tokio::spawn`.
+  - Database access is **not fail-closed**: a tenant without a `database` silently falls back to
+    the central pool.
+
+  `tenantry` wins by being **the safe, operable choice**: fail-closed by construction, a pool with
+  a provable global connection budget (designed with managed Postgres such as RDS in mind),
+  Tower-first, and a published isolation test harness.
+- **Fundamental difference from Laravel tenancy:** in Laravel, "initializing tenancy" **mutates
+  global state** (the default connection, the cache prefix), so it has to be reverted — the v4
+  queue lesson. In `tenantry` the context is **immutable and scoped to a Tokio task**: when the
+  scope ends, the state is gone. The cross-job state leak that v4 had to fix is **structurally
+  impossible**.
+- **Proposed MSRV:** Rust **1.94** (required by sqlx 0.9; edition 2024 alone would need 1.85).
+
+---
+
+## 1. Research: what exists and what it lacks
+
+I read the source each crate publishes on crates.io, not just its README.
+
+### 1.1 `tenancy` 0.1.0 (abdasis/tenancy-rs, Nov 2026) — the real competitor
+
+A fairly faithful port of Laravel tenancy. It has:
+
+- a framework-free core, with `Tenancy` as an `Arc` handle;
+- bootstrappers with `bootstrap`/`revert`, rolled back if one fails;
+- 9 events;
+- chainable resolvers over a framework-agnostic `RequestInfo`;
+- the context in a `tokio::task_local!`;
+- scoped ports (cache, storage, session) that fail with `NotResolved`;
+- about 90 tests.
+
+What it lacks:
+
+| Area | Problem |
+|---|---|
+| Pools | `RwLock<HashMap<TenantId, PgPool>>` with no eviction (a code comment admits it), no global limit, and no *single-flight*: two concurrent cold requests each build a pool and the last one wins. |
+| Fail-closed DB access | The tenant pool is fetched with `current_context()?.get::<TenantPool>()`, which returns an `Option`. **A tenant without `database` uses the central pool.** The HTTP edge fails closed; data access does not. |
+| `spawn` | `Tenancy::spawn` re-runs the whole bootstrap lifecycle in the new task. There is no cheap way to carry the existing context over. |
+| Cancellation | If the request is cancelled, the `revert`s don't run (only a `warn!` in `Drop`). |
+| Integration | Only an Axum `from_fn` middleware; no Tower `Layer`. |
+| Operations | `migrate_all` is sequential and stops at the first error, with no per-tenant report and no concurrency limit. |
+| Types | `TenantId` is fixed to `i64`. The path prefix is fixed to `/t/{slug}`. No JWT resolver. |
+| Quality | Postgres tests don't run in CI (no Postgres service is started). Docs are in Indonesian. |
+
+### 1.2 `axum-tenancy` 0.1.0 (Jan 2024)
+
+A placeholder: `src/lib.rs` is the `cargo new` template (`fn add`). It only reserves the name. Its
+README talks about tying tenancy to `axum-login` with SQLite. Nothing to learn from it, other than
+that the name is taken.
+
+### 1.3 `laravel-tenanted` 0.4.2 (for laravel-rust)
+
+Fully coupled to the laravel-rust framework (its DatabaseManager, DI, context and Artisan) and
+inspired by Rails' ActiveRecord::Tenanted. Postgres is second-class: it does not provision with
+`CREATE DATABASE`. It does, however, have **the best security ideas of the group**, and we will
+adopt them:
+
+- **Trust classification of resolvers** (`UntrustedHttp` vs `SignedSession`). If the tenant comes
+  from client input (header, path), an *authorizer* or an explicit opt-in
+  (`allow_public_tenants()`) is required, and in production the app refuses to start without an
+  authorizer. A denial returns **the same 404 as a missing tenant**, so tenants can't be
+  enumerated.
+- **Paranoid Host parsing.** It rejects duplicate Host headers, a Host that disagrees with the
+  URI authority, Host vs `X-Forwarded-Host` conflicts, comma-separated XFH, and multi-label
+  subdomains.
+- **Sentinel connection.** The default connection is `NO_TENANT_CONNECTION`, so any query outside a
+  tenant scope fails.
+- **Pinning pools that are in use.** An RAII guard prevents evicting or deleting a pool with
+  in-flight work, and `delete` drains with a timeout.
+- **Jobs never resurrect a deleted tenant.** If a job's tenant no longer exists, the job fails
+  permanently.
+- **Epoch-based cache keys.** The cache prefix includes an epoch, so a reused slug cannot see the
+  previous tenant's cache.
+- **`TenantIsolationAudit`.** It walks routes with a `{tenant}` parameter, probes them as a victim
+  tenant and checks they are rejected. This is the direct inspiration for our harness.
+
+What it lacks:
+
+- It is locked to one framework.
+- The LRU limit is *soft*: if every pool is busy, the cache grows without bound.
+- There is no global connection limit, and the LRU is O(n).
+- Resolvers are a single closure rather than composable traits.
+- IDs are untyped `String`s.
+- Migrations are sequential, with no lock across replicas.
+- There is no bootstrapper trait.
+- Event errors are discarded with `let _ =`.
+
+### 1.4 `rustango` 0.90.0 and `ferro-rs` 0.3.10
+
+**rustango** is a Django-style framework whose `tenancy` module is about 73k lines. It supports
+database-per-tenant (Postgres/MySQL/SQLite) and schema-per-tenant on Postgres only. In schema
+mode each tenant gets **its own LOGIN role**, because, in the code's own comments, `search_path`
+alone "kept nothing out" and `SET ROLE` can be undone from tenant SQL. It has **the best pool
+layer of the group**:
+
+- An LRU of per-tenant pools.
+- A semaphore limiting how many pools are built concurrently, plus a per-minute build rate limit,
+  so a reconnect storm gets a 503 with `Retry-After` instead of taking the database down.
+- At boot it compares the worst-case connection count with the server's `max_connections` and
+  fails if it doesn't fit.
+- Prewarming and invalidation.
+- A tenant whose migrations failed is served as a 503 maintenance response.
+- The header resolver is left out of the standard chain: "a client header must not pick the
+  tenant on a host nobody registered".
+
+What it lacks:
+
+- There is no global limit; the budget is `cache × pool`.
+- **The tenant is not in a task-local** (only a log label is).
+- The tenant is not carried into `spawn` or jobs; each job calls `with_tenant` by hand.
+- Its "for each tenant" is sequential.
+- There is no lifecycle event bus and no isolation harness.
+- It is tied to rustango's ORM, admin and registry.
+
+**ferro-rs** is a Laravel-style framework with about 2.4k lines of tenancy code. It only does
+single-database tenancy (a `tenant_id` column per row, via SeaORM); there is no
+database-per-tenant and no pool logic. Good ideas:
+
+- A configurable `TenantFailureMode`.
+- The JWT resolver builds on the authentication middleware that runs before it.
+- The worker reloads the tenant by id, and the job fails if the tenant no longer exists.
+- `tenant_id` is injected server-side, never taken from the request body.
+
+Concrete problems:
+
+- The lookup cache uses one `String` key space for both slug and id. The slug `"42"` collides
+  with the tenant whose id is 42, which can return the wrong tenant.
+- `current_tenant()` calls `try_read()` on an `RwLock` and returns `None` under contention, which
+  is indistinguishable from "no tenant".
+- Resolvers return `Option`, so a database error looks the same as "not found".
+- `TenantScope` calls `panic!` outside a tenant scope.
+
+Lessons for us:
+
+- **Typed cache keys**, never shared string key spaces.
+- Three-state resolver results: error, not applicable, found.
+- No locks on the hot path of the context. Ours is immutable: an `Arc`, no lock.
+
+### 1.5 Laravel tenancy v3/v4 — what we take and what we don't
+
+Sources: the v3 docs (the package docs), the v4 docs (the v4 docs), and
+the `archtechx/tenancy` source (branches `3.x`, `v3.4.0`, `master`).
+
+| Laravel tenancy concept | In tenantry | Note |
+|---|---|---|
+| `Tenant` + `TenantWithDatabase` | `trait Tenant` + `trait TenantWithDatabase` | Equally composable. |
+| Central connection vs a `tenant` connection built from a template | `CentralDb` vs `TenantDb`, **distinct types** | Laravel tenancy only switches the *default* connection, so code that names a connection explicitly is not switched (a documented footgun). Here there is no "default". |
+| `tenancy_db_*` keys merged into the connection config | `DatabaseLocation` with a closed set of fields | v4 had to switch to an allowlist (`host`, `port`, `username`, `password`…) for security. We start closed. |
+| `DatabaseTenancyBootstrapper::$harden` (v4) | `current_database()` check in `after_connect` | Same idea: verify that the connection points at the right database. |
+| Bootstrappers with `bootstrap()`/`revert()`; v4 reverts in reverse order, and only those that were bootstrapped | Same, but revert is rarely needed (§5.5) | |
+| `initialize`/`end`/`run`/`central` | `initialize`/`end`/`run`/`central` | Laravel tenancy's `run` restores the previous tenant in a `finally`. With a `task_local`, nesting restores it automatically: leaving the inner scope brings back the outer one. |
+| `runForMultiple` (one error aborts the loop) / `fleet run` | `for_each_tenant().concurrency(n)` | v4 added `-p=N` and `--skip-failing` to migrations. We are concurrent with `continue_on_error` from day one. |
+| One middleware + resolver per method, `$onFail` | `TenantResolver` + combinators; `TenancyLayer` with a failure policy | |
+| Resolver cache with a TTL; auto-invalidation only in `DomainTenantResolver` | `.cached(ttl)`, invalidated by **all** `Updated`/`Deleted` events | |
+| `central_domains` + `PreventAccessFromCentralDomains` | `SubdomainResolver` returns `Skip` on central domains; `CentralOnlyLayer` | v3 footgun: central routes not wrapped in `Route::domain` are reachable from tenant domains. We add `CentralOnlyLayer`, which rejects a request whose Host resolves to a tenant. |
+| Early identification (v4): controllers constructed before identification see the central context | Not applicable | In Tower/Axum the layer runs before the handler, and there are no stateful constructors. |
+| `universal` routes (v4) | `TenancyLayer::optional()` + the `OptionalTenant<T>` extractor | |
+| Events `Creating/Created`, `Initializing/Initialized`, `Ending/Ended`, `Bootstrapping/…`, `DatabaseCreated/Migrated/Seeded/Deleted` | `TenancyEvent` (§5.6) | Domain events, resource-syncing events and `Saving/Updating` come later. |
+| `JobPipeline` (`CreateDatabase → Migrate → Seed`, synchronous by default) | `provision().then(migrate(M)).then(seed(f))` as a listener | |
+| `QueueTenancyBootstrapper` | `TenantEnvelope` + `run_job` | See below. |
+| Pending tenants, resource syncing, impersonation, maintenance mode, RLS | Out of scope for v0.1 | Maintenance mode is cheap to add as a listener that vetoes `Initializing`. |
+
+**The queue lesson, precisely.** In v3 (through 3.4) the bootstrapper added `tenant_id` to the job
+payload and initialized the tenant on `JobProcessing`, but it **never reverted**. A long-running
+worker therefore stayed in the last tenant's context:
+
+- A central job without a `tenant_id` could run with that tenant's database, cache and storage.
+- A later job for the same tenant reused stale state, because initialization was skipped when the
+  id matched.
+
+The workaround was `$forceRefresh`. In v4 (backported to `3.x`), each `JobProcessing` initializes
+tenancy, `end()` is called if the job has no tenant, and tenancy is reverted on
+`JobProcessed`/`JobFailed`. The old behaviour became opt-in as `PersistentQueueTenancyBootstrapper`.
+
+In `tenantry` all three failures are impossible by design:
+
+- A job without a `TenantEnvelope` runs with no context, so touching tenant data returns
+  `NoTenant`.
+- Each job creates its own scope.
+- There is no "reuse if the id matches", because there is no global state to reuse.
+
+**Other Laravel tenancy footguns we avoid by construction:**
+
+- `DB::` and raw queries are not scoped (single-database mode).
+- `unique` validation rules are not scoped.
+- v3 cache isolation relies on tags alone.
+- With RLS (v4), PgBouncer in transaction mode can leak the session variable between tenants. This
+  matters for when we build single-database support: use `SET LOCAL` inside a transaction, never
+  a session-level `SET`.
+
+### 1.6 Research conclusion
+
+No existing option has all of the following:
+
+1. a framework-agnostic core plus Tower;
+2. data access that is fail-closed **by type**;
+3. a pool with a **hard global connection budget**;
+4. cheap propagation to `spawn` and jobs;
+5. concurrent fleet operations with reports;
+6. a reusable isolation harness that runs against real Postgres in CI.
+
+That is the gap.
+
+---
+
+## 2. Design principles
+
+1. **Fail-closed by type, not by convention.** Without a tenant there is no way to get a handle
+   to the tenant database: the function returns `Err(NoTenant)`. There is no "default pool" to
+   fall back to. The central connection is a **different type** (`CentralDb`), so mixing the two
+   is a compile error, not something code review has to catch.
+2. **No global mutable state.** No `static` holding the current tenant. The context lives in a
+   `task_local!` and in the request extensions; when the scope ends, it is gone.
+3. **Adding tenancy does not force a rewrite.** For an existing app the change is: add a layer,
+   and change `State<PgPool>` to `TenantDb` in the handlers that touch tenant data. Handlers
+   that don't touch tenant data stay as they are.
+4. **Small core, thin integrations.** If an integration needs something the core doesn't expose,
+   the core gets fixed; integrations don't work around it.
+5. **Operable.** Metrics, `tracing` spans carrying `tenant_id`, explicit limits, and per-tenant
+   reports for fleet operations.
+6. **No `unsafe`.** `#![forbid(unsafe_code)]` in every crate. None is needed.
+
+---
+
+## 3. Workspace and features
+
+```
+tenantry/
+├── crates/
+│   ├── tenantry/          # core: types, traits, context, lifecycle, events, jobs
+│   ├── tenantry-sqlx/     # pools, provisioning, migrations (Postgres; SQLite for tests)
+│   ├── tenantry-tower/    # Layer/Service: resolves the tenant per request
+│   ├── tenantry-axum/     # Axum extractors and ergonomics
+│   └── tenantry-test/     # isolation harness (published)
+├── examples/              # one working example per milestone
+├── docs/{design.md, journal/}
+└── docker-compose.yml     # Postgres for integration tests
+```
+
+| Crate | Features | Default |
+|---|---|---|
+| `tenantry` | `http` (resolvers over `http::request::Parts`), `jwt` (claim resolver with a user-supplied verifier), `jwt-jsonwebtoken` (ready-made verifier using `jsonwebtoken`), `cache` (TTL-cached resolver via `moka`), `serde`, `uuid` | `http`, `serde` |
+| `tenantry-sqlx` | `postgres`, `sqlite`, `migrate`, `provision`, `metrics` | `postgres`, `migrate`, `provision` |
+| `tenantry-tower` | — (depends on `tenantry/http`) | — |
+| `tenantry-axum` | `sqlx` (the `TenantDb` extractor) | `sqlx` |
+
+Core dependencies: `tokio` (`rt`, `sync`, `macros` only), `thiserror`, `tracing`, `futures-core`,
+`pin-project-lite`, and optionally `http` and `serde`. **No `async-trait`**: we use native
+`async fn` in traits (see §5.1).
+
+---
+
+## 4. Domain model
+
+### 4.1 `TenantId`
+
+```rust
+/// Validated tenant identifier: `[a-z0-9][a-z0-9_-]{0,62}`.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TenantId(Arc<str>);
+
+impl TenantId {
+    pub fn new(s: impl AsRef<str>) -> Result<Self, InvalidTenantId>;
+    pub fn as_str(&self) -> &str;
+}
+impl FromStr for TenantId { /* ... */ }
+impl From<uuid::Uuid> for TenantId { /* feature "uuid" */ }
+```
+
+**Decision: one concrete type, not a generic associated `type Id`.** The ID ends up in database
+names, cache keys, logs and job payloads. A single type validated at construction makes all of
+those uses safe without repeating validation: there is no way to build a `TenantId` that injects
+SQL into a `CREATE DATABASE`. Numeric and UUID IDs convert into it. `Arc<str>` makes cloning an
+atomic increment rather than a string copy.
+
+### 4.2 `Tenant`
+
+```rust
+/// A tenant record. Your own type (a struct you load from the central DB).
+pub trait Tenant: Send + Sync + 'static {
+    fn id(&self) -> &TenantId;
+}
+```
+
+Users bring their own struct (`Hotel`, `Account`, `Organization`…). It is the equivalent of the
+Laravel tenancy `Tenant` model. Extra capabilities are separate traits, as in Laravel tenancy
+(`TenantWithDatabase`):
+
+```rust
+// in tenantry-sqlx
+pub trait TenantWithDatabase: Tenant {
+    /// Where this tenant's data lives. Default: database `{prefix}{id}` on the template server.
+    fn database(&self) -> DatabaseLocation { DatabaseLocation::Default }
+}
+```
+
+**Rust note: `Send + Sync + 'static`.**
+
+- `Send` means a value can be moved to another thread.
+- `Sync` means it can be shared by reference between threads. Tokio's multi-threaded runtime moves
+  tasks between threads, so everything that lives in the context must be `Send + Sync`.
+- `'static` means "borrows nothing with a limited lifetime". The tenant has to be able to outlive
+  the request that resolved it, for example inside a `spawn`.
+
+### 4.3 `TenantStore` — where tenants live
+
+```rust
+pub trait TenantStore: Send + Sync + 'static {
+    type Tenant: Tenant;
+
+    fn find(&self, id: &TenantId)
+        -> impl Future<Output = Result<Option<Self::Tenant>, StoreError>> + Send;
+    fn find_by_domain(&self, host: &str)
+        -> impl Future<Output = Result<Option<Self::Tenant>, StoreError>> + Send;
+    /// Streams every tenant (for fleet operations). Must not load everything in memory.
+    fn all(&self) -> impl Stream<Item = Result<Self::Tenant, StoreError>> + Send + '_;
+    fn insert(&self, t: &Self::Tenant) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn delete(&self, id: &TenantId) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+```
+
+Bundled implementations: `InMemoryStore` (tests) and `tenantry_sqlx::PgTenantStore` (a `tenants`
+table plus a `tenant_domains` table in the central database, with the migration included). Any
+other source, such as an API or an existing table in your app, takes five methods to implement.
+
+---
+
+## 5. Core public API
+
+### 5.1 A note on `async fn` in traits
+
+Since Rust 1.75 you can write `async fn` in traits, with one catch: the returned `Future` is not
+guaranteed to be `Send`, so it can't be used from `tokio::spawn`. That is why the signatures above
+use the desugared form `fn x(..) -> impl Future<Output = ..> + Send`. Implementors can still write
+`async fn x(..)`, and the compiler checks that the future is `Send`.
+
+The cost: these traits are **not object-safe**, so `Box<dyn TenantResolver>` is not possible. We
+solve that the way Tower does: **static composition with combinators** (`a.or(b)`), which produces
+a concrete type that is dispatched without a vtable. Where `dyn` is really needed (the list of
+event listeners, registered at runtime), an internal "erased" trait returns
+`Pin<Box<dyn Future>>`.
+
+### 5.2 Resolution (identification)
+
+```rust
+pub enum Resolution<T> {
+    /// This resolver identified the tenant.
+    Found(T),
+    /// This resolver does not apply to the request (e.g. no header present, central domain).
+    Skip,
+}
+
+pub trait TenantResolver<Req>: Send + Sync + 'static {
+    type Tenant: Tenant;
+    /// Where the identifier came from. Drives the authorization requirement (§9.2).
+    const TRUST: Trust;
+
+    fn resolve(&self, req: &Req)
+        -> impl Future<Output = Result<Resolution<Self::Tenant>, ResolveError>> + Send;
+}
+
+pub enum Trust {
+    /// Derived from routing the operator controls (Host on a verified domain).
+    Routing,
+    /// Derived from a cryptographically verified credential (JWT signature checked).
+    Verified,
+    /// Derived from raw client input (header, path, query). Needs an authorizer.
+    Untrusted,
+}
+```
+
+`ResolveError::NotFound` (an identifier is present but no such tenant exists) **stops the chain**:
+the next resolver is not tried. Otherwise a header could "rescue" an invalid subdomain.
+
+Bundled resolvers (feature `http`). They operate on `http::request::Parts`, which is not a
+framework but the vocabulary type shared by the whole ecosystem:
+
+```rust
+DomainResolver::new(store)                         // exact Host → tenant_domains (Trust::Routing)
+SubdomainResolver::new(store, ["example.com"])     // {id}.example.com          (Trust::Routing)
+HeaderResolver::new(store, "x-tenant")             //                           (Trust::Untrusted)
+PathResolver::new(store, "/t/{tenant}")            // configurable pattern      (Trust::Untrusted)
+JwtClaimResolver::new(store, verifier, "tid")      // claim of a VERIFIED JWT   (Trust::Verified)
+```
+
+Combinators:
+
+```rust
+let resolver = DomainResolver::new(store.clone())
+    .or(SubdomainResolver::new(store.clone(), ["example.com"]))
+    .cached(Duration::from_secs(30));             // feature "cache", invalidated by events
+
+// Defense in depth: the token's tenant MUST match the subdomain's tenant.
+let api_resolver = SubdomainResolver::new(store.clone(), ["api.example.com"])
+    .must_match(JwtClaimResolver::new(store.clone(), verifier, "tid"));
+```
+
+`must_match` is new compared with Laravel tenancy and with the crates analysed: it stops a valid token for
+tenant A from being used against `b.example.com`.
+
+**Safe Host handling.** Domain resolvers use `HostSource`. By default it reads only `Host` or
+`:authority`, and rejects duplicate Host headers or a Host that differs from the authority.
+`X-Forwarded-Host` is read only with an explicit `HostSource::trusted_proxy(...)`.
+
+`JwtClaimResolver` **never decodes an unverified token**. It takes an `impl JwtVerifier`, a
+one-method trait. The `jwt-jsonwebtoken` feature provides a ready-made one.
+
+### 5.3 Tenant context
+
+```rust
+/// The initialized tenancy for one tenant. Cheap to clone (Arc).
+#[derive(Clone)]
+pub struct TenantContext { /* Arc<Inner> */ }
+
+impl TenantContext {
+    pub fn id(&self) -> &TenantId;
+    pub fn tenant<T: Tenant>(&self) -> Result<&T, TenancyError>;      // downcast; errors on type mismatch
+    pub fn get<R: Send + Sync + 'static>(&self) -> Result<&R, TenancyError>; // resources from bootstrappers
+}
+
+// Free functions that read the task-local:
+pub fn current() -> Result<TenantContext, TenancyError>;              // Err(NoTenant) if none
+pub fn current_tenant<T: Tenant>() -> Result<Arc<T>, TenancyError>;
+pub fn try_current() -> Option<TenantContext>;                        // for "universal" code
+```
+
+See §6 for how the context propagates.
+
+### 5.4 `Tenancy` — the entry point
+
+```rust
+pub struct Tenancy<S: TenantStore> { /* Arc<Inner> */ }
+
+impl<S: TenantStore> Tenancy<S> {
+    pub fn builder(store: S) -> TenancyBuilder<S>;
+    pub fn store(&self) -> &S;
+
+    /// Initialize tenancy for `tenant`, run `fut` inside it, end tenancy. Laravel tenancy's tenancy()->run().
+    pub async fn run<F: Future>(&self, tenant: S::Tenant, fut: F) -> Result<F::Output, TenancyError>;
+    /// Same, loading the tenant from the store first (fails if it no longer exists).
+    pub async fn run_by_id<F: Future>(&self, id: &TenantId, fut: F) -> Result<F::Output, TenancyError>;
+    /// Explicit central scope: inside it, `current()` returns `Err(CentralScope)`, not NoTenant.
+    pub async fn central<F: Future>(&self, fut: F) -> F::Output;
+
+    /// Lower level, for integrations: build the context without entering it.
+    pub async fn initialize(&self, tenant: S::Tenant) -> Result<TenantContext, TenancyError>;
+    pub async fn end(&self, ctx: TenantContext, reason: EndReason);
+
+    /// fleet run — see §8.
+    pub fn for_each_tenant(&self) -> FleetRun<'_, S>;
+
+    pub async fn create(&self, tenant: S::Tenant) -> Result<TenantContext, TenancyError>;
+    pub async fn delete(&self, id: &TenantId, opts: DeleteOptions) -> Result<(), TenancyError>;
+}
+
+let tenancy = Tenancy::builder(store)
+    .bootstrapper(SqlxBootstrapper::new(pools.clone()))
+    .bootstrapper(TracingBootstrapper)          // adds tenant_id to the current span
+    .listener(on_created(provision_and_migrate(pools.clone(), MIGRATOR)))
+    .build();
+```
+
+### 5.5 Bootstrappers
+
+```rust
+pub trait Bootstrapper: Send + Sync + 'static {
+    /// Prepare tenant-scoped resources and put them in the context being built.
+    fn bootstrap(&self, tenant: &dyn AnyTenant, ctx: &mut ContextBuilder)
+        -> impl Future<Output = Result<(), BootstrapError>> + Send;
+    /// Undo external side effects. Most bootstrappers don't need it (§6.4).
+    fn revert(&self, ctx: &TenantContext) -> impl Future<Output = ()> + Send { async {} }
+}
+```
+
+**The key difference from Laravel tenancy.** In Laravel, `DatabaseTenancyBootstrapper` *changes the global
+default connection* and `revert()` restores it. In `tenantry`, a bootstrapper **inserts a resource
+into the context** (`ctx.insert(TenantDbHandle { .. })`) and code reads it from there. There is
+nothing global to restore. `revert` exists only for external side effects, such as metrics or
+notifying another service.
+
+Order: bootstrappers run in registration order. If one fails, the ones before it are reverted in
+reverse order and initialization fails (as in `tenancy`).
+
+**Lazy bootstrapping.** `SqlxBootstrapper` opens no connections; it inserts a cheap handle. A
+connection is requested only when the handler calls `db.acquire()`, so a request that never touches
+the database never costs a connection.
+
+### 5.6 Events
+
+```rust
+#[non_exhaustive]
+pub enum TenancyEvent<'a> {
+    Creating { tenant: &'a dyn AnyTenant },          // can veto
+    Created { ctx: &'a TenantContext },
+    Initializing { tenant: &'a dyn AnyTenant },       // can veto (e.g. maintenance mode)
+    Initialized { ctx: &'a TenantContext },
+    Ending { ctx: &'a TenantContext, reason: EndReason },
+    Ended { id: &'a TenantId, reason: EndReason },
+    DatabaseCreated { id: &'a TenantId },
+    Migrated { id: &'a TenantId, applied: &'a [i64] },
+    Deleting { id: &'a TenantId },                    // can veto
+    Deleted { id: &'a TenantId },
+}
+
+pub enum EndReason { Completed, Failed, Panicked, Cancelled }
+
+pub trait Listener: Send + Sync + 'static {
+    fn handle(&self, event: &TenancyEvent<'_>) -> impl Future<Output = Result<(), ListenerError>> + Send;
+}
+```
+
+The error policy is explicit, unlike `let _ =`:
+
+- An error in an `-ing` event **aborts the operation**.
+- An error in an `-ed` event is logged with `tracing::error!` and counted in a metric, and the
+  operation carries on, because it already happened.
+
+`#[non_exhaustive]` lets us add events without a semver break.
+
+The equivalent of Laravel tenancy's `JobPipeline` (`CreateDatabase → MigrateDatabase → SeedDatabase` on
+`TenantCreated`) is a composed listener:
+`on_created(provision().then(migrate(M)).then(seed(f)))`. It is synchronous by default: creating a
+tenant doesn't finish until its database is ready (fail-closed).
+
+### 5.7 Errors
+
+```rust
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum TenancyError {
+    #[error("no tenant in the current context")]  NoTenant,
+    #[error("code ran in an explicit central scope")] CentralScope,
+    #[error("tenant not found")]                   NotFound,      // same public message as Forbidden
+    #[error("tenant not found")]                   Forbidden,
+    #[error("tenant is in maintenance")]           Maintenance,
+    #[error(transparent)] Store(#[from] StoreError),
+    #[error(transparent)] Bootstrap(#[from] BootstrapError),
+    // ...
+}
+```
+
+`NotFound` and `Forbidden` share a message and an HTTP status (404) so tenants can't be
+enumerated. Logs and metrics tell them apart.
+
+---
+
+## 6. Context propagation
+
+### 6.1 Mechanism: `tokio::task_local!`
+
+```rust
+tokio::task_local! {
+    static CURRENT: Scope;   // enum Scope { Tenant(TenantContext), Central }
+}
+```
+
+**Why `task_local` and not `thread_local`.** In Tokio, a task (a `Future`) can start on one thread,
+suspend at an `.await` and resume on another. A `thread_local` would "see" the tenant of another
+task that ran on that thread: a cross-tenant leak. A `task_local` is attached to the **future**.
+`CURRENT.scope(ctx, fut)` wraps `fut`, and every time Tokio polls it, it installs the value and
+removes it on return. No other task can see it.
+
+**Why it isn't generic.** A `static` can't be generic over the tenant type. So the context stores
+the tenant as `Arc<dyn Any + Send + Sync>` and `tenant::<T>()` downcasts it. The runtime check
+costs next to nothing, and a type mismatch returns an error, not a panic.
+
+### 6.2 Requests
+
+`tenantry-tower` resolves the tenant, calls `tenancy.initialize()`, stores the `TenantContext` in
+the request extensions, and runs `CURRENT.scope(ctx, inner.call(req))`.
+
+**The response body.** The service future completes when the response *headers* are ready. A
+streaming body (SSE, large files, gRPC streams in Tonic) is polled **afterwards**, outside the
+scope. So the layer also wraps the body in a `TenantBody` that re-installs the context on every
+`poll_frame` (with `LocalKey::sync_scope`). None of the crates analysed does this.
+
+### 6.3 `tokio::spawn` and `spawn_blocking`
+
+`tokio::spawn(fut)` creates a new task **without** the task-local. That is deliberate in Tokio, and
+for us it means spawned code fails with `NoTenant`: it fails closed and never uses another tenant's
+data. To carry the context over:
+
+```rust
+// 1. Drop-in helpers
+tenantry::spawn(async move { ... });              // captures current() and re-installs it
+tenantry::spawn_blocking(move || { ... });        // same for the blocking pool (sync_scope)
+
+// 2. An extension in the style of tracing::Instrument, for JoinSet, select!, etc.
+use tenantry::FutureExt as _;
+join_set.spawn(work().in_current_tenant()?);      // Err(NoTenant) if there is no context
+join_set.spawn(work().in_tenant(ctx.clone()));
+```
+
+Propagation is cheap: it clones an `Arc`, and the bootstrappers don't run again (unlike `tenancy`).
+The child task keeps the context alive while it runs, and with it the *lease* on its pool (§7), so
+the pool can't be evicted from under it.
+
+**Help against forgetting:** we document a `clippy.toml` rule for applications
+(`disallowed-methods = ["tokio::spawn", "tokio::task::spawn_blocking"]` with the message "use
+tenantry::spawn"), and the test harness includes a check for this (§10).
+
+### 6.4 End of scope, cancellation and panics
+
+`Tenancy::run` ends in one of four states (`EndReason`). Because the context is immutable and scoped
+to the future, **there is no state to "revert" so that the next unit of work starts clean**: that
+happens automatically. External side effects (`Bootstrapper::revert`, the `Ending`/`Ended` events)
+are handled like this:
+
+- **Completed / Failed:** they run inline with `.await`.
+- **Panicked:** the panic is caught with `catch_unwind` on the future
+  (`futures::FutureExt::catch_unwind`), the reverts run, and the panic is resumed.
+- **Cancelled** (the future is dropped, e.g. the client closed the connection): Rust has no
+  *async drop*, so the guard's `Drop` does a `tokio::spawn` of the revert with the context. This is
+  best-effort and documented: `revert` implementations can't assume they finish before the next
+  request starts.
+
+### 6.5 Background jobs
+
+```rust
+/// What goes into the queue: the tenant id, never the tenant data.
+#[derive(Serialize, Deserialize)]
+pub struct TenantEnvelope<J> {
+    pub tenant: TenantId,
+    pub job: J,
+}
+
+impl<J> TenantEnvelope<J> {
+    /// Capture the current tenant. Err(NoTenant) if called outside a tenant scope.
+    pub fn capture(job: J) -> Result<Self, TenancyError>;
+}
+
+// On the worker side:
+tenancy.run_job(envelope, |job| async move { handle(job).await }).await
+```
+
+`run_job` works like `run_by_id`:
+
+- It **reloads the tenant from the store** rather than trusting serialized data, which may be stale.
+- It initializes a fresh context **for every job** and ends it afterwards.
+- If the tenant was deleted, it returns `JobError::TenantGone`, which the integration turns into
+  "permanent failure, don't retry".
+
+This is exactly the Laravel tenancy v4 lesson (initialize per job, revert when done), except here it isn't a
+rule you have to follow: it is the only way the API works. The apalis integration (a later phase)
+will be a Tower `Layer` of about 50 lines on top of `run_job`, since apalis is built on Tower
+services.
+
+---
+
+## 7. Pool strategy (`tenantry-sqlx`)
+
+### 7.1 The problem
+
+Postgres uses one process per connection. Managed services (RDS, Cloud SQL, Azure) set
+`max_connections` from the instance's memory, typically a few hundred on small instances. With a
+database per tenant and a pool per database, 1,000 tenants × 5 connections blows well past that.
+What has to be bounded is the number of **connections open on the server**, not only the ones in
+use.
+
+### 7.2 Design: a connection budget with reservations
+
+```rust
+let pools = TenantPools::builder()
+    .admin_url(env::var("DATABASE_ADMIN_URL")?)   // for CREATE/DROP DATABASE
+    .tenant_url_template("postgres://app:{password}@db/{database}") // or connect options
+    .global_max_connections(300)        // total budget for this process
+    .per_tenant_max_connections(4)
+    .idle_timeout(Duration::from_secs(60))
+    .pool_idle_ttl(Duration::from_secs(300)) // pool unused → closed
+    .acquire_timeout(Duration::from_secs(5))
+    .build()?;
+```
+
+- **Reservation before creation.** Each tenant pool **reserves** `per_tenant_max` units of the
+  global budget (a `tokio::sync::Semaphore` with `global_max` permits) **before** it is created.
+  The sum of connections that can be open therefore never exceeds `global_max`. That is a
+  guarantee, not a heuristic. With 300/4, 75 pools can be alive at once.
+- **LRU eviction.** If there is no budget left, the **least recently used pool that is not in use**
+  is evicted.
+- **Release after close.** A reservation is released **when `pool.close().await` completes**, that
+  is, once its connections are actually closed on the server, not when the pool leaves the cache.
+  Otherwise there would briefly be more real connections than the budget.
+- **Back-pressure.** If every pool is in use and there is no budget, `acquire` waits up to
+  `acquire_timeout` and then returns `PoolError::Exhausted`. The LRU never grows past the cap (the
+  `laravel-tenanted` limit is *soft*).
+- **Single-flight.** If 50 cold requests for the same tenant arrive at once, **one** pool is built
+  and the rest wait for it (an async `OnceCell` per entry).
+- **Idle TTL.** A pool unused for `pool_idle_ttl` closes itself and returns its reservation.
+- **Storm protection** (an idea from rustango). A semaphore caps how many pools are built
+  concurrently (`max_concurrent_pool_builds`, default 8). After a deploy, 2,000 cold tenants don't
+  open 2,000 TLS handshakes against the database at once.
+- **Boot check.** `TenantPools::verify(&admin)` reads `SHOW max_connections` and warns (or fails,
+  configurable) if `global_max × expected_replicas` plus the central pool doesn't fit.
+- **Metrics** (optional `metrics` feature): live pools, reservations in use, evictions, acquire
+  wait time, pool builds.
+
+**Rust note: "in use" is defined by leases.** The cache stores `Arc<PoolEntry>`, and every
+`TenantDbHandle` in a context holds a clone of that `Arc` (a *lease*). A pool can be evicted only
+if nobody else holds a clone (`Arc::strong_count == 1`), and this is checked under the cache lock,
+so there is no race. Active requests, tasks spawned with the context and running jobs keep the pool
+alive without manual counters, and `Drop` releases the lease even on a panic or cancellation.
+
+**Why not sqlx's `PoolOptions::parent`.** sqlx 0.9 has a "parent pool" that shares a semaphore, but
+it is marked `#[doc(hidden)]` and documented as an internal API. It is not a stable contract, so we
+don't use it.
+
+**Why a reservation budget rather than a semaphore on in-use connections.** A semaphore around
+`acquire()` limits connections *in use*, but idle connections stay open on the server, and sqlx
+exposes no "connection closed" hook to count them down. Per-pool reservations over-provision a
+little (a pool with one open connection still reserves 4); that is the price of the guarantee, and
+it is tuned with `per_tenant_max_connections`. In practice this combines with PgBouncer or RDS
+Proxy, which will be documented.
+
+### 7.3 Fail-closed access
+
+```rust
+/// Handle to the current tenant's database. Only obtainable inside a tenant scope.
+pub struct TenantDb { /* lease */ }
+impl TenantDb {
+    pub fn current() -> Result<TenantDb, TenancyError>;   // Err(NoTenant) outside a scope
+    pub async fn acquire(&self) -> Result<PoolConnection<Postgres>, PoolError>;
+    pub async fn begin(&self) -> Result<Transaction<'static, Postgres>, PoolError>;
+}
+impl<'c> sqlx::Executor<'c> for &'c TenantDb { /* delegates to the tenant pool */ }
+
+/// The central (landlord) database. A different type on purpose.
+pub struct CentralDb(PgPool);
+```
+
+There is no `impl From<CentralDb> for TenantDb` and no "default" pool. A tenant with no database
+assigned makes initialization fail (`BootstrapError::NoDatabase`) instead of falling back to the
+central database.
+
+An extra check, on in debug builds and tests and optional in production: when a tenant connection
+is opened, `after_connect` compares `current_database()` with the expected name.
+
+### 7.4 Open to other strategies (not implemented yet)
+
+```rust
+pub trait IsolationStrategy: Send + Sync + 'static {
+    /// Which physical pool serves this tenant (database-per-tenant: one per tenant;
+    /// schema-per-tenant and single-db: shared).
+    fn pool_key(&self, tenant: &dyn AnyTenant) -> PoolKey;
+    /// Per-acquire setup (schema: SET search_path; single-db: SET LOCAL app.tenant_id for RLS).
+    fn on_acquire(&self, conn: &mut PgConnection, tenant: &TenantId)
+        -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+}
+```
+
+The cache is keyed by `PoolKey`, not `TenantId`, so schema-per-tenant and single-database fit
+without changing the pool manager. v0.1 ships only `DatabasePerTenant`.
+
+---
+
+## 8. Provisioning, migrations and fleet operations
+
+```rust
+// Provisioning (triggered by the on_created listener, or called directly)
+pools.provision(&tenant).await?;   // CREATE DATABASE "{prefix}{id}" [TEMPLATE tpl] OWNER role
+pools.drop_database(&tenant, DropOptions { force: true }).await?; // DROP DATABASE ... WITH (FORCE)
+
+// Per-tenant migrations: the usual sqlx Migrator, in a separate directory
+static TENANT_MIGRATIONS: Migrator = sqlx::migrate!("./migrations/tenant");
+
+// fleet migrate
+let report = tenancy.for_each_tenant()
+    .concurrency(8)
+    .only([id_a, id_b])            // --tenants=
+    .continue_on_error(true)
+    .migrate(&pools, &TENANT_MIGRATIONS)
+    .await;
+
+// fleet run — any closure, with the tenant context installed
+let report = tenancy.for_each_tenant()
+    .concurrency(16)
+    .run(|ctx| async move {
+        let db = TenantDb::current()?;
+        sqlx::query("UPDATE settings SET ...").execute(&db).await?;
+        Ok(())
+    })
+    .await;
+
+report.succeeded(); report.failed(); // Vec<(TenantId, Error)>, per-tenant durations
+```
+
+- **Safe database names.** Database names come from a validated `TenantId` and are also quoted as
+  identifiers (`quote_ident`). `CREATE DATABASE` doesn't accept bind parameters (`$1`), so this is
+  critical.
+- **Explicit drops.** `DROP DATABASE` requires an explicit `DeleteOptions::confirm()`. By default
+  `delete` removes the record and deprovisions only if asked to. Before dropping, the tenant's pool
+  is drained: it waits for leases, with a timeout, as `laravel-tenanted` does.
+- **Concurrency bounded twice:** by `concurrency(n)` and by the global connection budget, since each
+  tenant in the fleet run takes a reservation like any other. A `fleet run` on a worker can't
+  take the database down.
+- **Migration locking.** sqlx already takes an advisory lock per database while migrating, so two
+  replicas migrating at the same time don't collide. A test will verify this.
+- **`create` is all-or-nothing.** If a step after the `INSERT` fails (provisioning, migration), it
+  is compensated in reverse order (`DROP DATABASE` if it was created, then delete the record), and
+  `TenancyError::CreateFailed` reports which step failed. No half-created tenants.
+- **Templates.** `CREATE DATABASE ... TEMPLATE tenant_template` copies an already-migrated
+  database. It is much faster than migrating from scratch, and optional.
+- **No CLI in v0.1.** These are library functions; `examples/fleet.rs` shows how to build
+  `fleet migrate` / `fleet run` with `clap` in about 30 lines.
+
+---
+
+## 9. Security
+
+### 9.1 Threat model (summary)
+
+| Threat | Mitigation |
+|---|---|
+| Code running without a tenant uses another tenant's data or the central DB | No default; `TenantDb::current()` → `Err`. `CentralDb` is a different type. |
+| Context lost across `spawn` | Fail-closed, plus helpers, a `clippy.toml` lint and a harness check. |
+| Context leaking between tasks or jobs | `task_local` (not `thread_local`); a fresh context per job; no global state. |
+| Streaming body outside the scope | `TenantBody` re-installs the context. |
+| Host spoofing / proxies | Strict `HostSource`; XFH only behind an explicitly trusted proxy. |
+| Tenant selected by client input | `Trust::Untrusted` requires an `Authorizer` (or an explicit opt-in); in `release` builds the builder fails without one. |
+| Tenant A's token used on tenant B's domain | `must_match`. |
+| Tenant enumeration | NotFound and Forbidden → the same 404. |
+| SQL injection in DDL | Validated `TenantId` + `quote_ident`. |
+| Wrong pool | `after_connect` checks `current_database()` (debug/tests; optional in prod). |
+| Exhausting database connections | Global reservation budget; back-pressure. |
+| Central routes reachable from a tenant domain (Laravel tenancy v3 footgun) | `CentralOnlyLayer`. |
+| Connection config injectable through tenant data (Laravel tenancy v3 `tenancy_db_*`) | `DatabaseLocation` with a closed set of fields. |
+| Reconnect storm after a deploy | Pool-build semaphore. |
+| A reused ID sees stale data | The resolver cache is invalidated on `Deleted`; the epoch pattern is reserved for cache/storage integrations. |
+
+### 9.2 Tenant authorization
+
+```rust
+pub trait Authorizer<Req>: Send + Sync + 'static {
+    /// Is the caller of `req` allowed to act as `tenant`? Runs before bootstrap.
+    fn authorize(&self, req: &Req, tenant: &dyn AnyTenant)
+        -> impl Future<Output = Result<(), Forbidden>> + Send;
+}
+```
+
+### 9.3 Defense in depth (v0.2, planned design)
+
+A Postgres role per tenant (`GRANT` only on its own database), so that even a bug in the library
+can't read another tenant's database. `DatabaseLocation` already allows per-tenant credentials, so
+the API won't break.
+
+---
+
+## 10. Isolation harness (`tenantry-test`)
+
+Published so users can use it in their own tests:
+
+```rust
+#[tokio::test]
+async fn bookings_are_isolated() {
+    let h = IsolationHarness::postgres(env!("DATABASE_URL"))   // or ::sqlite() for fast tests
+        .tenants(3)
+        .migrations(&TENANT_MIGRATIONS)
+        .build().await;
+
+    // 1. What one tenant writes, no other tenant can read (write as A, read as B and C).
+    h.assert_isolated(
+        |_| async { sqlx::query("INSERT INTO bookings ...").execute(&TenantDb::current()?).await },
+        |_| async { sqlx::query_scalar("SELECT count(*) FROM bookings").fetch_one(&TenantDb::current()?).await },
+    ).await;
+
+    // 2. Without a tenant, it fails (it does not read the central DB).
+    h.assert_fails_without_tenant(|| my_service::list_bookings()).await;
+
+    // 3. Concurrency: 1,000 interleaved tasks from different tenants; each checks that
+    //    current() and current_database() are its own at every .await.
+    h.assert_no_crosstalk(|ctx| my_service::list_bookings()).await;
+}
+
+// For HTTP apps (Tower): walk routes, request as tenant A with B's credentials, and check
+// for 404/403 without tenant A ever being initialized (inspired by TenantIsolationAudit).
+let report = HttpIsolationAudit::new(app, &h).routes(["/bookings", "/guests/{id}"]).run().await;
+```
+
+The harness tests itself in CI against a real Postgres.
+
+---
+
+## 11. End-to-end example (Axum + sqlx)
+
+```rust
+use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use tenantry::{Tenancy, resolvers::{DomainResolver, SubdomainResolver}};
+use tenantry_sqlx::{PgTenantStore, TenantPools, SqlxBootstrapper, TenantDb, provision_and_migrate};
+use tenantry_tower::TenancyLayer;
+use tenantry_axum::CurrentTenant;
+
+static TENANT_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/tenant");
+
+#[derive(Clone, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
+struct Hotel { id: tenantry::TenantId, name: String }
+impl tenantry::Tenant for Hotel { fn id(&self) -> &tenantry::TenantId { &self.id } }
+impl tenantry_sqlx::TenantWithDatabase for Hotel {}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let central = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    let store = PgTenantStore::<Hotel>::new(central.clone());
+
+    let pools = TenantPools::builder()
+        .admin_url(std::env::var("DATABASE_ADMIN_URL")?)
+        .database_prefix("tenant_")
+        .global_max_connections(300)
+        .per_tenant_max_connections(4)
+        .build()?;
+
+    let tenancy = Tenancy::builder(store.clone())
+        .bootstrapper(SqlxBootstrapper::new(pools.clone()))
+        .listener(provision_and_migrate(pools.clone(), &TENANT_MIGRATIONS))
+        .build();
+
+    let resolver = DomainResolver::new(store.clone())
+        .or(SubdomainResolver::new(store, ["example.com"]));
+
+    let tenant_routes = Router::new()
+        .route("/bookings", get(list_bookings))
+        .layer(TenancyLayer::new(tenancy.clone(), resolver)); // fail-closed: 404 without a tenant
+
+    let central_routes = Router::new()
+        .route("/signup", axum::routing::post(signup))
+        .with_state((tenancy, central));
+
+    let app = Router::new().merge(tenant_routes).merge(central_routes);
+    axum::serve(tokio::net::TcpListener::bind("0.0.0.0:3000").await?, app).await?;
+    Ok(())
+}
+
+#[derive(serde::Serialize, sqlx::FromRow)]
+struct Booking { id: i64, guest: String }
+
+// Before: async fn list_bookings(State(pool): State<PgPool>) -> ...
+// After:  only the parameter type changes.
+async fn list_bookings(
+    CurrentTenant(hotel): CurrentTenant<Hotel>,
+    db: TenantDb,
+) -> Result<Json<Vec<Booking>>, tenantry_axum::Error> {
+    tracing::info!(hotel = %hotel.name, "listing bookings");
+    let rows = sqlx::query_as("SELECT id, guest FROM bookings").fetch_all(&db).await?;
+
+    // Background work that stays on the right tenant:
+    tenantry::spawn(async { audit::record("bookings.listed").await });
+    Ok(Json(rows))
+}
+
+#[derive(serde::Deserialize)]
+struct SignupForm { slug: String, name: String }
+
+async fn signup(
+    State((tenancy, _central)): State<(Tenancy<PgTenantStore<Hotel>>, sqlx::PgPool)>,
+    Json(form): Json<SignupForm>,
+) -> Result<StatusCode, tenantry_axum::Error> {
+    let hotel = Hotel { id: form.slug.parse()?, name: form.name };
+    // Creating → INSERT into the central DB → Created → CREATE DATABASE → migrations.
+    // If anything fails, no half-created tenant is left behind (see §8).
+    tenancy.create(hotel).await?;
+    Ok(StatusCode::CREATED)
+}
+```
+
+The `tenantry-axum` extractors (`CurrentTenant<T>`, `OptionalTenant<T>`, `TenantDb`) read the
+`TenantContext` that the layer left in the request extensions. If the layer isn't mounted they
+respond with a 500 and a clear message ("TenancyLayer missing") rather than a silent 404: that is a
+developer configuration error, not a client error.
+
+In Tonic it is the same `TenancyLayer` (`Server::builder().layer(...)`), and the context is read
+with `tenantry::current()`.
+
+---
+
+## 12. What sets tenantry apart
+
+| | `tenancy` | `laravel-tenanted` | rustango | ferro-rs | **tenantry** |
+|---|---|---|---|---|---|
+| Framework-independent | Yes (Axum only) | No | No | No | **Yes, Tower-first** |
+| Postgres database-per-tenant with provisioning | Yes | No (hooks) | Yes | No | **Yes** |
+| Fail-closed DB access | No (falls back to central) | Yes (sentinel) | Yes | Mixed (`Allow`, panic) | **Yes, by type** |
+| Global connection limit | No | No | Cache × pool + check | — | **Yes, guaranteed** |
+| Pool LRU | No | Soft, O(n) | Yes | — | **Hard, with leases** |
+| Single-flight / build limit | No | Per-tenant mutex | Semaphore + rate | — | **Both** |
+| Tenant in a task-local | Yes | Yes | No | Yes (behind `RwLock`) | **Yes, lock-free** |
+| Context across `spawn` | Re-bootstrap | Helper | No | No | **`Arc` clone** |
+| Streaming bodies | No | No | No | No | **Yes** |
+| Jobs: reload by id, fail if deleted | Manual | Yes | Manual | Yes | **Yes** |
+| Resolver trust levels | No | Yes | Header opt-in | No | **Yes, + `must_match`** |
+| Concurrent fleet runs with reports | Sequential, aborts | Sequential, report | Sequential, report | — | **Concurrent, report** |
+| Published isolation harness | No | Yes (laravel-rust) | No | No | **Yes, generic** |
+| Real Postgres in CI | No | — | — | — | **Yes** |
+
+---
+
+## 13. Milestone plan (v0.1)
+
+| Milestone | Scope | Example |
+|---|---|---|
+| M1 | Workspace, CI (fmt, clippy -D warnings, tests, docs, MSRV), core: `TenantId`, `Tenant`, `TenantStore` (in-memory), context + `spawn`, `Tenancy::run`, bootstrappers, events | `examples/core_only.rs` |
+| M2 | HTTP resolvers + combinators + `Authorizer`, `tenantry-tower` (incl. `TenantBody`) | `examples/tower_hello.rs` |
+| M3 | `tenantry-sqlx`: `TenantPools` (budget, LRU, single-flight, leases), `TenantDb`, `PgTenantStore`, provisioning | `examples/axum_sqlx.rs` |
+| M4 | Migrations, `for_each_tenant`, `TenantEnvelope`/`run_job`, `tenantry-axum` | `examples/fleet.rs`, `examples/jobs.rs` |
+| M5 | `tenantry-test`, README (5-minute quickstart + "Coming from Laravel tenancy"), CHANGELOG, publish 0.1.0 | `examples/isolation_tests.rs` |
+
+Each milestone closes with a note in `docs/journal/`.
+
+---
+
+## 14. Open questions
+
+1. **Concrete `TenantId`** (a validated string) instead of a generic associated type. Does that
+   fit the ID shapes we expect (UUIDs, integers, slugs)?
+2. **Reservation budget** (hard guarantee, some over-provisioning) vs. a semaphore on in-use
+   connections (more efficient, no guarantee about idle connections). Recommendation: reservations.
+3. **Synchronous creation:** `tenancy.create()` doesn't return until the database is provisioned
+   and migrated. Laravel tenancy allows queuing this. Keep it synchronous in v0.1 and add the queued
+   variant with the apalis integration?
+4. **Mandatory authorizer** for `Untrusted` resolvers (header/path) in `release` builds. This is
+   stricter than Laravel tenancy. Acceptable?
+5. **Reserving names:** publish `0.0.0` placeholders for `tenantry`, `tenantry-sqlx`,
+   `tenantry-tower`, `tenantry-axum` and `tenantry-test` on crates.io now?

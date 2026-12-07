@@ -1,0 +1,31 @@
+# tenantry
+
+Multi-tenancy for Rust services: framework-agnostic, secure by default, and built for
+database-per-tenant on PostgreSQL.
+
+> **Status: pre-alpha.** The API is being built in the open and is not published yet.
+> See [`docs/design.md`](docs/design.md) for the design.
+
+## Goals
+
+- **Fail-closed.** No resolved tenant means the operation fails. There is no "default" database
+  to fall back to.
+- **Framework-agnostic core.** A Tower layer makes it work with Axum, Tonic and anything else built
+  on Tower.
+- **Adding tenancy shouldn't force a rewrite.** Inspired by the developer experience of
+  the established Laravel tenancy packages for Laravel.
+- **Operable.** Per-tenant pools with LRU eviction under a hard global connection budget, plus
+  fleet-wide migrations with bounded concurrency.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.
