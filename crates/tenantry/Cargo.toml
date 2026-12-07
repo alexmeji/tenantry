@@ -9,7 +9,13 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["http"]
+## Resolvers for HTTP requests (`http::request::Parts`).
+http = ["dep:http"]
+
 [dependencies]
+http = { workspace = true, optional = true }
 futures-core.workspace = true
 futures-util.workspace = true
 pin-project-lite.workspace = true

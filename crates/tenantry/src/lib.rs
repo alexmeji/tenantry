@@ -31,6 +31,7 @@ mod error;
 mod event;
 mod id;
 mod propagate;
+pub mod resolve;
 mod store;
 mod tenancy;
 mod tenant;
