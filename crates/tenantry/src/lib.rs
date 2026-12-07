@@ -25,14 +25,22 @@
 
 #![forbid(unsafe_code)]
 
+mod bootstrap;
 mod context;
 mod error;
+mod event;
 mod id;
 mod propagate;
+mod store;
+mod tenancy;
 mod tenant;
 
+pub use bootstrap::Bootstrapper;
 pub use context::{ContextBuilder, TenantContext, current, current_tenant, try_current};
 pub use error::{BoxError, StoreError, TenancyError};
+pub use event::{EndReason, Listener, TenancyEvent};
 pub use id::{InvalidTenantId, MAX_LEN as MAX_TENANT_ID_LEN, TenantId};
 pub use propagate::{FutureExt, Scoped, spawn, spawn_blocking};
+pub use store::{InMemoryStore, TenantStore};
+pub use tenancy::{Tenancy, TenancyBuilder};
 pub use tenant::{AnyTenant, Tenant};

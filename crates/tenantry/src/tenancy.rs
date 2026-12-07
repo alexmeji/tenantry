@@ -1,0 +1,386 @@
+//! [`Tenancy`]: the entry point.
+
+use std::fmt;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+
+use futures_util::FutureExt as _;
+use tracing::Instrument as _;
+
+use crate::bootstrap::{Bootstrapper, DynBootstrapper};
+use crate::context::{ContextBuilder, Scope, TenantContext};
+use crate::error::TenancyError;
+use crate::event::{DynListener, EndReason, Listener, TenancyEvent};
+use crate::store::TenantStore;
+use crate::{AnyTenant, Tenant, TenantId};
+
+/// The entry point: runs code as a tenant, and creates and deletes tenants.
+///
+/// Build one at startup with [`Tenancy::builder`] and share it (cloning is cheap: it's an `Arc`).
+///
+/// ```
+/// use tenantry::{InMemoryStore, Tenancy, Tenant, TenantId};
+///
+/// #[derive(Clone)]
+/// struct Hotel { id: TenantId }
+/// impl Tenant for Hotel {
+///     fn id(&self) -> &TenantId { &self.id }
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), tenantry::TenancyError> {
+/// let tenancy = Tenancy::builder(InMemoryStore::<Hotel>::new()).build();
+/// let id: TenantId = "acme".parse().unwrap();
+/// tenancy.create(Hotel { id: id.clone() }).await?;
+///
+/// let name = tenancy
+///     .run_by_id(&id, async { tenantry::current().map(|ctx| ctx.id().to_string()) })
+///     .await??;
+/// assert_eq!(name, "acme");
+///
+/// // Outside the scope there is no tenant: fail-closed.
+/// assert!(tenantry::current().is_err());
+/// # Ok(()) }
+/// ```
+pub struct Tenancy<S> {
+    inner: Arc<Inner<S>>,
+}
+
+struct Inner<S> {
+    store: S,
+    bootstrappers: Vec<Box<dyn DynBootstrapper>>,
+    listeners: Vec<Box<dyn DynListener>>,
+}
+
+impl<S> Clone for Tenancy<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<S> fmt::Debug for Tenancy<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tenancy")
+            .field(
+                "bootstrappers",
+                &self
+                    .inner
+                    .bootstrappers
+                    .iter()
+                    .map(|b| b.name())
+                    .collect::<Vec<_>>(),
+            )
+            .field("listeners", &self.inner.listeners.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: TenantStore> Tenancy<S> {
+    /// Starts building a `Tenancy` over `store`.
+    pub fn builder(store: S) -> TenancyBuilder<S> {
+        TenancyBuilder {
+            store,
+            bootstrappers: Vec::new(),
+            listeners: Vec::new(),
+        }
+    }
+
+    /// The tenant store.
+    pub fn store(&self) -> &S {
+        &self.inner.store
+    }
+
+    /// Initializes tenancy for `tenant`, runs `fut` as that tenant, then ends tenancy.
+    ///
+    /// This is Laravel tenancy's `tenancy()->run()`. Scopes nest: running another tenant inside
+    /// `fut` switches to it for the inner future only, and the outer tenant is back afterwards.
+    ///
+    /// `fut` also runs inside a `tracing` span carrying the tenant id.
+    ///
+    /// If `fut` panics, tenancy ends with [`EndReason::Panicked`] and the panic is resumed. If the
+    /// returned future is dropped before completing, tenancy ends with [`EndReason::Cancelled`]
+    /// on a spawned task.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`initialize`](Self::initialize). Errors from `fut` itself are in its output.
+    pub async fn run<F: Future>(
+        &self,
+        tenant: S::Tenant,
+        fut: F,
+    ) -> Result<F::Output, TenancyError> {
+        let ctx = self.initialize(tenant).await?;
+        Ok(self.run_in(ctx, fut).await)
+    }
+
+    /// Like [`run`](Self::run), loading the tenant from the store first.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::NotFound`] if the tenant doesn't exist (for instance, it was deleted after a
+    /// job was enqueued), plus the errors of [`initialize`](Self::initialize).
+    pub async fn run_by_id<F: Future>(
+        &self,
+        id: &TenantId,
+        fut: F,
+    ) -> Result<F::Output, TenancyError> {
+        let tenant = self
+            .inner
+            .store
+            .find(id)
+            .await?
+            .ok_or(TenancyError::NotFound)?;
+        self.run(tenant, fut).await
+    }
+
+    /// Runs `fut` in an explicit central scope.
+    ///
+    /// Inside it, [`current`](crate::current) returns [`TenancyError::CentralScope`] rather than
+    /// [`TenancyError::NoTenant`], which makes "this code intentionally runs without a tenant"
+    /// visible in errors and logs. Use it for admin work and fleet orchestration.
+    pub async fn central<F: Future>(&self, fut: F) -> F::Output {
+        Scope::Central.enter(fut).await
+    }
+
+    /// Initializes tenancy for `tenant` and returns its context, without entering it.
+    ///
+    /// For integrations that manage the scope themselves. Every successful `initialize` should be
+    /// paired with [`end`](Self::end).
+    ///
+    /// # Errors
+    ///
+    /// - [`TenancyError::Listener`] if an `Initializing` listener rejects it.
+    /// - [`TenancyError::Bootstrap`] if a bootstrapper fails. The bootstrappers that already ran
+    ///   are reverted, in reverse order.
+    pub async fn initialize(&self, tenant: S::Tenant) -> Result<TenantContext, TenancyError> {
+        let tenant: Arc<dyn AnyTenant> = Arc::new(tenant);
+        self.dispatch(&TenancyEvent::Initializing { tenant: &*tenant })
+            .await?;
+
+        let mut builder = ContextBuilder::new(tenant);
+        for (i, bootstrapper) in self.inner.bootstrappers.iter().enumerate() {
+            if let Err(source) = bootstrapper.bootstrap(&mut builder).await {
+                let id = builder.id().clone();
+                // Revert what already ran. Reverts see the resources inserted so far.
+                let partial = builder.build();
+                for done in self.inner.bootstrappers[..i].iter().rev() {
+                    done.revert(&partial).await;
+                }
+                return Err(TenancyError::Bootstrap {
+                    bootstrapper: bootstrapper.name(),
+                    tenant: id,
+                    source,
+                });
+            }
+        }
+
+        let ctx = builder.build();
+        tracing::debug!(tenant = %ctx.id(), "tenancy initialized");
+        self.dispatch(&TenancyEvent::Initialized { ctx: &ctx })
+            .await?;
+        Ok(ctx)
+    }
+
+    /// Ends tenancy for `ctx`: fires `Ending`, reverts bootstrappers in reverse order, fires
+    /// `Ended`.
+    pub async fn end(&self, ctx: TenantContext, reason: EndReason) {
+        // Neither event is blocking, so dispatch can't fail here.
+        let _ = self
+            .dispatch(&TenancyEvent::Ending { ctx: &ctx, reason })
+            .await;
+        for bootstrapper in self.inner.bootstrappers.iter().rev() {
+            bootstrapper.revert(&ctx).await;
+        }
+        let id = ctx.id().clone();
+        drop(ctx);
+        let _ = self
+            .dispatch(&TenancyEvent::Ended { id: &id, reason })
+            .await;
+        tracing::debug!(tenant = %id, ?reason, "tenancy ended");
+    }
+
+    /// Creates a tenant: fires `Creating`, inserts it into the store, fires `Created`.
+    ///
+    /// Creation is all-or-nothing. If a `Created` listener fails (for example, provisioning the
+    /// tenant's database), the tenant is deleted from the store again and the error is returned.
+    /// Listeners that create external resources should clean up after themselves when they fail.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::Listener`] if a `Creating` or `Created` listener fails, and
+    /// [`TenancyError::Store`] if the store fails (including when the id already exists).
+    pub async fn create(&self, tenant: S::Tenant) -> Result<(), TenancyError> {
+        self.dispatch(&TenancyEvent::Creating { tenant: &tenant })
+            .await?;
+        self.inner.store.insert(&tenant).await?;
+
+        if let Err(err) = self
+            .dispatch(&TenancyEvent::Created { tenant: &tenant })
+            .await
+        {
+            tracing::warn!(tenant = %tenant.id(), "tenant creation failed after insert, rolling back");
+            if let Err(rollback) = self.inner.store.delete(tenant.id()).await {
+                tracing::error!(
+                    tenant = %tenant.id(),
+                    error = &rollback as &dyn std::error::Error,
+                    "could not roll back the tenant record"
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Deletes a tenant: fires `Deleting`, deletes it from the store, fires `Deleted`.
+    ///
+    /// Integrations that own per-tenant resources (such as a database) listen to these events.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::NotFound`] if the tenant doesn't exist, [`TenancyError::Listener`] if a
+    /// `Deleting` listener rejects it, and [`TenancyError::Store`] if the store fails.
+    pub async fn delete(&self, id: &TenantId) -> Result<(), TenancyError> {
+        if self.inner.store.find(id).await?.is_none() {
+            return Err(TenancyError::NotFound);
+        }
+        self.dispatch(&TenancyEvent::Deleting { id }).await?;
+        if !self.inner.store.delete(id).await? {
+            return Err(TenancyError::NotFound);
+        }
+        let _ = self.dispatch(&TenancyEvent::Deleted { id }).await;
+        Ok(())
+    }
+
+    /// Dispatches `event` to every listener.
+    ///
+    /// The library calls this for its own events; integrations call it for theirs (such as
+    /// [`TenancyEvent::DatabaseCreated`]). See [`TenancyEvent`] for the error policy.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::Listener`] with the first listener error, for blocking events only.
+    pub async fn dispatch(&self, event: &TenancyEvent<'_>) -> Result<(), TenancyError> {
+        for listener in &self.inner.listeners {
+            if let Err(source) = listener.handle(event).await {
+                if event.is_blocking() {
+                    return Err(TenancyError::Listener {
+                        event: event.name(),
+                        source,
+                    });
+                }
+                tracing::error!(
+                    event = event.name(),
+                    tenant = %event.tenant_id(),
+                    error = &*source as &dyn std::error::Error,
+                    "tenancy listener failed"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_in<F: Future>(&self, ctx: TenantContext, fut: F) -> F::Output {
+        let span = tracing::info_span!("tenant", tenant = %ctx.id());
+        let mut guard = EndGuard {
+            tenancy: self.clone(),
+            ctx: Some(ctx.clone()),
+        };
+
+        // `AssertUnwindSafe`: we never observe `fut`'s state after a panic; we only run the
+        // tenancy teardown, then resume the panic.
+        let result = Scope::Tenant(ctx)
+            .enter(AssertUnwindSafe(fut).catch_unwind())
+            .instrument(span)
+            .await;
+
+        let ctx = guard.disarm();
+        match result {
+            Ok(output) => {
+                self.end(ctx, EndReason::Completed).await;
+                output
+            }
+            Err(panic) => {
+                self.end(ctx, EndReason::Panicked).await;
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+}
+
+/// Ends tenancy if the scoped future is dropped before it completes.
+///
+/// Rust has no async `Drop`, so the teardown is spawned onto the runtime. It is best-effort: it
+/// can't run if the runtime is shutting down.
+struct EndGuard<S: TenantStore> {
+    tenancy: Tenancy<S>,
+    ctx: Option<TenantContext>,
+}
+
+impl<S: TenantStore> EndGuard<S> {
+    fn disarm(&mut self) -> TenantContext {
+        self.ctx
+            .take()
+            .unwrap_or_else(|| unreachable!("EndGuard disarmed twice"))
+    }
+}
+
+impl<S: TenantStore> Drop for EndGuard<S> {
+    fn drop(&mut self) {
+        let Some(ctx) = self.ctx.take() else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let tenancy = self.tenancy.clone();
+                handle.spawn(async move { tenancy.end(ctx, EndReason::Cancelled).await });
+            }
+            Err(_) => {
+                tracing::warn!(tenant = %ctx.id(), "tenant scope cancelled outside a runtime; teardown skipped");
+            }
+        }
+    }
+}
+
+/// Builds a [`Tenancy`]. Created by [`Tenancy::builder`].
+pub struct TenancyBuilder<S> {
+    store: S,
+    bootstrappers: Vec<Box<dyn DynBootstrapper>>,
+    listeners: Vec<Box<dyn DynListener>>,
+}
+
+impl<S: TenantStore> TenancyBuilder<S> {
+    /// Adds a bootstrapper. Bootstrappers run in the order they are added.
+    #[must_use]
+    pub fn bootstrapper(mut self, bootstrapper: impl Bootstrapper) -> Self {
+        self.bootstrappers.push(Box::new(bootstrapper));
+        self
+    }
+
+    /// Adds a listener. Listeners are called in the order they are added.
+    #[must_use]
+    pub fn listener(mut self, listener: impl Listener) -> Self {
+        self.listeners.push(Box::new(listener));
+        self
+    }
+
+    /// Builds the `Tenancy`.
+    #[must_use]
+    pub fn build(self) -> Tenancy<S> {
+        Tenancy {
+            inner: Arc::new(Inner {
+                store: self.store,
+                bootstrappers: self.bootstrappers,
+                listeners: self.listeners,
+            }),
+        }
+    }
+}
+
+impl<S> fmt::Debug for TenancyBuilder<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenancyBuilder")
+            .field("bootstrappers", &self.bootstrappers.len())
+            .field("listeners", &self.listeners.len())
+            .finish_non_exhaustive()
+    }
+}
