@@ -11,7 +11,7 @@ categories.workspace = true
 
 [dependencies]
 # Not `workspace = true`: older Cargo can't turn off default features of an inherited dependency.
-tenantry = { path = "../tenantry", version = "0.0.0", default-features = false }
+tenantry = { path = "../tenantry", version = "0.1.0", default-features = false }
 thiserror.workspace = true
 
 [lints]

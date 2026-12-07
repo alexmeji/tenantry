@@ -1,25 +1,198 @@
 # tenantry
 
-Multi-tenancy for Rust services: framework-agnostic and secure by default. On PostgreSQL, tenants
-get their own database, their own schema, or their own rows in shared tables (enforced by
-Row-Level Security).
-
-> **Status: pre-alpha.** The API is being built in the open and is not published yet.
-> See [`docs/design.md`](docs/design.md) for the design.
-
-## Goals
+Multi-tenancy for Rust services: framework-agnostic and secure by default. On PostgreSQL, each
+tenant gets its own database, its own schema, or its own rows in shared tables (enforced by
+Row-Level Security). The isolation holds for any code that uses the connection: plain sqlx,
+SeaORM or raw SQL.
 
 - **Fail-closed.** No resolved tenant means the operation fails. There is no "default" database
   to fall back to.
-- **ORM-agnostic isolation.** Tenants are kept apart at the connection level (database,
-  `search_path`, or Row-Level Security), so sqlx, SeaORM or raw SQL are isolated alike, with no
-  ORM plugin.
-- **Framework-agnostic core.** A Tower layer makes it work with Axum, Tonic and anything else built
-  on Tower.
-- **Adding tenancy shouldn't force a rewrite.** Handlers and queries stay as they are: the tenant
-  comes from the request's scope, not from parameters threaded through every call.
-- **Operable.** Per-tenant pools with LRU eviction under a hard global connection budget, plus
-  fleet-wide migrations with bounded concurrency.
+- **Isolation at the connection, not in the ORM.** A connection handed to tenant A *is* tenant
+  A's: its database, its `search_path`, or its RLS setting. There is no plugin per ORM to keep in
+  sync, and no query that slips past one.
+- **No global state.** The tenant lives in an immutable, task-scoped context: it follows the
+  request through `.await` points and `tenantry::spawn`, and nothing has to be reset afterwards.
+- **Operable.** Per-tenant pools under a hard global connection budget, with LRU eviction; fleet
+  migrations and fleet runs with bounded concurrency; background jobs that carry their tenant.
+- **Testable.** `tenantry-test` checks *your* code for cross-tenant leaks against a real database.
+
+> **Status: 0.1, pre-release.** The API may change before 1.0. Requires Rust 1.94+ and Tokio.
+
+## Quickstart
+
+Hotels as tenants, one database each, served by Axum. With PostgreSQL running
+(`docker compose up -d --wait` in this repository), this is
+[`examples/quickstart.rs`](examples/quickstart.rs):
+
+```toml
+[dependencies]
+tenantry = "0.1"
+tenantry-sqlx = "0.1"
+tenantry-tower = "0.1"
+tenantry-axum = "0.1"
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+tokio = { version = "1", features = ["full"] }
+```
+
+```rust
+use axum::Router;
+use axum::routing::get;
+use serde::{Deserialize, Serialize};
+use tenantry::resolve::http::SubdomainResolver;
+use tenantry::{BoxError, Tenancy, Tenant, TenantId, TenantStore as _};
+use tenantry_axum::{CurrentTenant, Db};
+use tenantry_sqlx::{
+    PgTenantStore, Provisioner, SqlxBootstrapper, TenantPools, TenantWithDatabase,
+};
+use tenantry_tower::TenancyLayer;
+
+// 1. Your tenant: any struct with an id.
+#[derive(Clone, Serialize, Deserialize)]
+struct Hotel {
+    id: TenantId,
+    name: String,
+}
+
+impl Tenant for Hotel {
+    fn id(&self) -> &TenantId {
+        &self.id
+    }
+}
+
+impl TenantWithDatabase for Hotel {} // one database per hotel
+
+// 2. Your handlers: the tenant and its database come from the request.
+async fn rooms(hotel: CurrentTenant<Hotel>, Db(db): Db) -> Result<String, String> {
+    let mut conn = db.acquire().await.map_err(|e| e.to_string())?; // this hotel's database only
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rooms")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{} has {count} rooms\n", hotel.name))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BoxError> {
+    let url = "postgres://postgres:postgres@localhost:55432/postgres";
+
+    // 3. Where tenants are stored, and how their databases are managed.
+    let store = PgTenantStore::<Hotel>::new(sqlx::PgPool::connect(url).await?);
+    store.setup().await?;
+    let pools = TenantPools::builder()
+        .admin_url(url)
+        .database_prefix("quickstart_")
+        .build()?;
+
+    // 4. Tenancy: open the tenant's database per request, create and migrate it per new tenant.
+    let tenancy = Tenancy::builder(store.clone())
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(pools.clone()))
+        .listener_with(|events| {
+            Provisioner::new(pools, events).migrator(sqlx::migrate!("./migrations"))
+        })
+        .build();
+
+    if tenancy.store().find(&"acme".parse()?).await?.is_none() {
+        tenancy
+            .create(Hotel {
+                id: "acme".parse()?,
+                name: "Acme Resort".into(),
+            })
+            .await?; // the database exists and is migrated when this returns
+    }
+
+    // 5. The app: `acme.localhost` is Acme's; unknown hosts get a 404.
+    let app = Router::new()
+        .route("/rooms", get(rooms))
+        .layer(TenancyLayer::new(
+            tenancy.clone(),
+            SubdomainResolver::new(store, ["localhost"]),
+        ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+    println!("try: curl -H 'Host: acme.localhost' localhost:3000/rooms");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+```
+
+```console
+$ curl -H 'Host: acme.localhost' localhost:3000/rooms
+Acme Resort has 0 rooms
+$ curl -i -H 'Host: initech.localhost' localhost:3000/rooms
+HTTP/1.1 404 Not Found
+```
+
+Creating a tenant created and migrated `quickstart_acme`. A request for Acme can only ever get
+connections to that database, and code without a tenant gets an error, not a connection.
+
+## Choosing an isolation strategy
+
+The application code is the same for all three; the choice is one line at startup.
+
+| Strategy | Type | A tenant's data lives in | Kept apart by |
+|---|---|---|---|
+| Database per tenant | `TenantPools` | its own database | separate pools, under a global connection budget |
+| Schema per tenant | `SchemaPerTenant` | its own schema in a shared database | `search_path`, set on every connection |
+| Row-level | `RowLevel` | shared tables, with a tenant column | PostgreSQL Row-Level Security policies |
+
+Row-level mode refuses to start with a role that bypasses RLS, and `rls::audit` lists tenant
+tables without a policy. Behind PgBouncer in transaction mode, use `transaction_pooler()`: only
+transactions are allowed, with a setting local to each one.
+
+## Using an ORM
+
+Hand the ORM the pool from `TenantDb::current()?.pool()`. Every connection it takes from that pool
+is bound to the current tenant, and an entity needs no tenant column or filter. See
+[`examples/seaorm.rs`](examples/seaorm.rs), which runs unchanged on all three strategies.
+
+## Fleets and jobs
+
+```rust
+// Migrate every tenant, eight at a time.
+let report = tenancy.for_each_tenant().concurrency(8).migrate(pools, &MIGRATOR).await?;
+
+// Run code as every tenant.
+let report = tenancy.for_each_tenant().run(|ctx| async move { /* … */ Ok(()) }).await;
+
+// Background jobs: the tenant id travels with the job, and the worker runs it in a fresh scope.
+let envelope = TenantEnvelope::capture(SendInvoice { booking: 42 })?; // in a request
+tenancy.run_job(envelope, send_invoice).await?;                       // in the worker
+```
+
+See [`examples/fleet.rs`](examples/fleet.rs) and [`examples/jobs.rs`](examples/jobs.rs).
+
+## Testing for leaks
+
+```rust
+#[tokio::test]
+async fn rooms_are_isolated() {
+    let harness = IsolationHarness::builder(isolation).migrator(&MIGRATOR).build().await.unwrap();
+
+    harness.assert_isolated(|_| add_room("101"), |_| count_rooms()).await; // A writes, B and C can't see it
+    harness.assert_fails_without_tenant(count_rooms).await;               // no tenant, no data
+    harness.assert_no_crosstalk(100, |_| async { count_rooms().await.map(drop) }).await;
+
+    harness.cleanup().await.unwrap();
+}
+```
+
+See [`examples/isolation_tests.rs`](examples/isolation_tests.rs).
+
+## Crates
+
+| Crate | What it does |
+|---|---|
+| [`tenantry`](crates/tenantry) | The core: tenants, resolvers, the task-scoped context, lifecycle events, fleet runs, job envelopes. No database or framework dependency. |
+| [`tenantry-postgres`](crates/tenantry-postgres) | Driver-free PostgreSQL rules: names, isolation SQL, RLS policies and audit. |
+| [`tenantry-sqlx`](crates/tenantry-sqlx) | The three strategies on sqlx: pools, `TenantDb`, provisioning, migrations, a tenant store. |
+| [`tenantry-tower`](crates/tenantry-tower) | `TenancyLayer`: resolves the tenant per request, for Axum, Tonic and any Tower service. |
+| [`tenantry-axum`](crates/tenantry-axum) | The `CurrentTenant<T>` and `Db` extractors. |
+| [`tenantry-test`](crates/tenantry-test) | The isolation test harness. |
+
+How it works and why: [`docs/design.md`](docs/design.md), and the build journal in
+[`docs/journal`](docs/journal).
 
 ## License
 
