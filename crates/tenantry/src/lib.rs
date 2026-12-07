@@ -25,10 +25,14 @@
 
 #![forbid(unsafe_code)]
 
+mod context;
 mod error;
 mod id;
+mod propagate;
 mod tenant;
 
+pub use context::{ContextBuilder, TenantContext, current, current_tenant, try_current};
 pub use error::{BoxError, StoreError, TenancyError};
 pub use id::{InvalidTenantId, MAX_LEN as MAX_TENANT_ID_LEN, TenantId};
+pub use propagate::{FutureExt, Scoped, spawn, spawn_blocking};
 pub use tenant::{AnyTenant, Tenant};
