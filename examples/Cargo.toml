@@ -31,21 +31,30 @@ path = "fleet.rs"
 name = "jobs"
 path = "jobs.rs"
 
+[[bin]]
+name = "isolation_tests"
+path = "isolation_tests.rs"
+
+[[bin]]
+name = "quickstart"
+path = "quickstart.rs"
+
 [dependencies]
-axum = { version = "0.8.4", default-features = false, features = ["tokio"] }
+axum = { version = "0.8.4", default-features = false, features = ["tokio", "http1"] }
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 tenantry-axum.workspace = true
 tenantry-sqlx.workspace = true
+tenantry-test.workspace = true
 serde_json = "1.0.140"
 tenantry-tower.workspace = true
 sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio", "macros"] }
 serde = { workspace = true, features = ["derive"] }
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
 tower = { workspace = true, features = ["util"] }
 tenantry = { workspace = true, features = ["serde"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.19", features = ["fmt", "env-filter"] }
 
