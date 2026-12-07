@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/alexmeji/tenantry"
 keywords = ["multi-tenancy", "tenant", "saas", "tokio", "sqlx"]
 categories = ["database", "web-programming", "asynchronous"]
 
