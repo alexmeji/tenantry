@@ -24,6 +24,37 @@ connection: plain sqlx, SeaORM or raw SQL.
 
 > **Status: 0.2.** The API may change before 1.0. Requires Rust 1.94+ and Tokio.
 
+## How a request is served
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant L as TenancyLayer
+    participant S as Tenant store<br/>(CachedStore)
+    participant T as Tenancy::run
+    participant H as Your handler
+    participant P as Tenant pools
+    participant D as acme's data
+
+    C->>L: GET /rooms (Host: acme.example.com)
+    L->>S: resolve "acme"
+    alt unknown, malformed or not authorized
+        L-->>C: 404 Not Found (the same for all three)
+    end
+    L->>T: run as acme
+    Note over T: bootstrappers, Initializing / Initialized events,<br/>task-scoped tenant context
+    T->>H: call the handler
+    H->>P: TenantDb::current()
+    P->>D: a connection bound to acme<br/>(its database, search_path or RLS setting)
+    D-->>H: rows of acme only
+    H-->>C: 200 OK
+    Note over T: Ending / Ended: nothing to reset,<br/>the context ends with the task
+```
+
+Outside a request (a job, a CLI command, a fleet migration) the same scope comes from
+`Tenancy::run`; without a tenant scope, `TenantDb::current()` fails instead of guessing.
+
 ## Quickstart
 
 Hotels as tenants, one database each, served by Axum. With PostgreSQL running
@@ -137,6 +168,14 @@ connections to that database, and code without a tenant gets an error, not a con
 
 The application code is the same for all three; the choice is one line at startup.
 
+```mermaid
+flowchart LR
+    R([request for acme]) --> C{strategy}
+    C -->|database per tenant| P1[acme's pool] --> D1[(database hotel_acme)]
+    C -->|schema per tenant| P2[shared pool<br/>search_path = hotel_acme] --> D2[(shared database<br/>schema hotel_acme)]
+    C -->|row-level| P3[shared pool<br/>tenantry.tenant_id = acme] --> D3[(shared tables<br/>RLS keeps acme's rows)]
+```
+
 | Strategy | Type | A tenant's data lives in | Kept apart by |
 |---|---|---|---|
 | Database per tenant | `TenantPools` | its own database | separate pools, under a global connection budget |
@@ -148,6 +187,21 @@ tables without a policy. Behind PgBouncer in transaction mode, use `transaction_
 transactions are allowed, with a setting local to each one.
 
 For production:
+
+```mermaid
+flowchart TB
+    subgraph Budget["global_max_connections = 100"]
+        A["acme pool (5)<br/>in use"]
+        G["globex pool (5)<br/>in use"]
+        I["initech pool (5)<br/>idle, least recently used"]
+        F["free units"]
+    end
+    N([request for umbrella]) --> Q{room in the budget?}
+    Q -->|yes| F
+    Q -->|no| E{an idle pool?}
+    E -->|yes| X["close initech's pool,<br/>open umbrella's"]
+    E -->|no, all in use| W["wait up to acquire_timeout,<br/>then Exhausted (503)"]
+```
 
 - **Database per tenant** leases a tenant's pool for the whole request by default, so
   `global_max_connections / per_tenant_max_connections` tenants (20 by default) can have requests
@@ -190,11 +244,13 @@ is bound to the current tenant, and an entity needs no tenant column or filter. 
 [`examples/seaorm.rs`](examples/seaorm.rs), which runs unchanged on all three strategies.
 
 For Diesel, [`tenantry-diesel`](crates/tenantry-diesel) gives a pool whose `transaction` runs as
-the current tenant (schema per tenant or row-level, on PostgreSQL).
+the current tenant (schema per tenant or row-level, on PostgreSQL). Step by step:
+[`examples/diesel`](examples/diesel/README.md).
 
 For [Laravel for Rust](https://crates.io/crates/laravel-rust),
 [`tenantry-laravel`](crates/tenantry-laravel) gives each tenant its own Laravel connection and makes
-it the default for that tenant's requests, so models and queries need no change.
+it the default for that tenant's requests, so models and queries need no change. Step by step:
+[`examples/laravel`](examples/laravel/README.md).
 
 ## Fleets and jobs
 
