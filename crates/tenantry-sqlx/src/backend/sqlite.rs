@@ -7,7 +7,10 @@
 //!
 //! Like the cross-schema caveat of schema per tenant, this stops code that *forgets* the tenant,
 //! not code that names another tenant on purpose: SQL run as one tenant can `ATTACH` another
-//! tenant's file by path. Don't run SQL built from user input.
+//! tenant's file by path. To close that, build SQLite without `ATTACH` and have the pools check
+//! it (see [`require_attach_disabled`](crate::sqlite::TenantPoolsBuilder::require_attach_disabled)).
+//!
+//! [`TenantPoolsBuilder`]: crate::TenantPoolsBuilder
 
 use std::collections::HashSet;
 use std::io;
@@ -31,6 +34,7 @@ pub struct SqliteServer {
     /// Canonical, so it matches what SQLite reports for an open file.
     directory: PathBuf,
     options: SqliteConnectOptions,
+    require_attach_disabled: bool,
 }
 
 impl SqliteServer {
@@ -47,6 +51,26 @@ impl SqliteServer {
 pub struct SqliteConfig {
     directory: Option<PathBuf>,
     options: Option<SqliteConnectOptions>,
+    require_attach_disabled: bool,
+}
+
+/// Whether the SQLite library this process uses was built without `ATTACH`
+/// (`SQLITE_MAX_ATTACHED=0`). See
+/// [`require_attach_disabled`](crate::sqlite::TenantPoolsBuilder::require_attach_disabled).
+///
+/// # Errors
+///
+/// If an in-memory SQLite database can't be opened.
+pub async fn attach_is_disabled() -> Result<bool> {
+    let mut conn =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().in_memory(true)).await?;
+    let disabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_compile_options WHERE compile_options = 'MAX_ATTACHED=0')",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    conn.close().await?;
+    Ok(disabled)
 }
 
 fn io_error(err: io::Error) -> Error {
@@ -77,7 +101,24 @@ impl Backend for Sqlite {
         std::fs::create_dir_all(&directory).map_err(io_error)?;
         let directory = directory.canonicalize().map_err(io_error)?;
         let options = config.options.unwrap_or_default();
-        Ok(SqliteServer { directory, options })
+        Ok(SqliteServer {
+            directory,
+            options,
+            require_attach_disabled: config.require_attach_disabled,
+        })
+    }
+
+    fn check_server(server: &SqliteServer) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if server.require_attach_disabled && !attach_is_disabled().await? {
+                return Err(Error::Config(
+                    "SQLite was built with ATTACH, so one tenant's SQL could open another tenant's \
+                     file: build it with LIBSQLITE3_FLAGS=\"-DSQLITE_MAX_ATTACHED=0\" (see \
+                     require_attach_disabled)",
+                ));
+            }
+            Ok(())
+        })
     }
 
     fn tenant_options(server: &Self::Server, database: &str) -> Options<Self> {
@@ -250,6 +291,27 @@ impl TenantPoolsBuilder<Sqlite> {
     #[must_use]
     pub fn tenant_options(mut self, options: SqliteConnectOptions) -> Self {
         self.server.options = Some(options);
+        self
+    }
+
+    /// Refuses to open tenant databases unless SQLite was built without `ATTACH`.
+    ///
+    /// Each tenant has its own file, but SQL run as one tenant can still `ATTACH` another
+    /// tenant's file by path. SQLite can't switch `ATTACH` off at run time through sqlx, but it
+    /// can be compiled without it. sqlx builds SQLite from source, so set this when building
+    /// (in `.cargo/config.toml`'s `[env]`, or your CI and Dockerfile):
+    ///
+    /// ```text
+    /// LIBSQLITE3_FLAGS="-DSQLITE_MAX_ATTACHED=0"
+    /// ```
+    ///
+    /// The setting applies to the whole process: nothing in it can attach a database. With this
+    /// option, the first tenant pool checks the setting, and fails with
+    /// [`Error::Config`](crate::Error::Config) if `ATTACH` is still available, so a build without
+    /// the flag can't ship by mistake. See also [`attach_is_disabled`](crate::sqlite::attach_is_disabled).
+    #[must_use]
+    pub fn require_attach_disabled(mut self) -> Self {
+        self.server.require_attach_disabled = true;
         self
     }
 }

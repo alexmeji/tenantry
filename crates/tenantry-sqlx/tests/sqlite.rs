@@ -355,3 +355,41 @@ async fn a_pool_kept_beyond_its_lease_does_not_hang_eviction() {
     drop(x);
     pools.lease(&hotel("y")).await.unwrap();
 }
+
+/// Runs both ways: as usual (SQLite with `ATTACH`), and built with
+/// `LIBSQLITE3_FLAGS="-DSQLITE_MAX_ATTACHED=0"`.
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_can_be_required_off() {
+    let scratch = Scratch::new();
+    let pools = TenantPools::builder()
+        .directory(&scratch.0)
+        .database_prefix("t_")
+        .require_attach_disabled()
+        .build()
+        .unwrap();
+    let isolation = Isolation::from(pools.clone());
+    for id in ["alpha", "beta"] {
+        isolation.provision(&hotel(id)).await.unwrap();
+    }
+    let alpha = isolation.tenant_db(&hotel("alpha")).unwrap();
+
+    if tenantry_sqlx::sqlite::attach_is_disabled().await.unwrap() {
+        // Alpha works, and can't open beta's file.
+        let mut conn = alpha.acquire().await.unwrap();
+        let beta_file = scratch.0.join("t_beta.sqlite");
+        let attach = sqlx::query("ATTACH DATABASE ? AS beta")
+            .bind(beta_file.to_string_lossy().into_owned())
+            .execute(&mut *conn)
+            .await;
+        let err = attach.unwrap_err().to_string();
+        assert!(err.contains("too many attached databases"), "{err}");
+    } else {
+        // No tenant pool opens, so the build can't ship without the flag.
+        match alpha.acquire().await {
+            Err(Error::Config(msg)) => assert!(msg.contains("SQLITE_MAX_ATTACHED=0"), "{msg}"),
+            Err(other) => panic!("expected a configuration error, got {other}"),
+            Ok(_) => panic!("expected a configuration error, got a connection"),
+        }
+    }
+    drop((alpha, isolation, pools));
+}

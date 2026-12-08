@@ -69,6 +69,13 @@ pub trait Backend: sqlx::Database + sealed::Sealed {
     #[doc(hidden)]
     fn expected_database(server: &Self::Server, database: &str) -> String;
 
+    /// Checks, once per [`TenantPools`](crate::TenantPools) before its first tenant pool, what can
+    /// only be checked with a connection.
+    #[doc(hidden)]
+    fn check_server(_server: &Self::Server) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Which database `conn` is connected to.
     #[doc(hidden)]
     fn current_database(conn: &mut Self::Connection) -> BoxFuture<'_, Result<String>>;

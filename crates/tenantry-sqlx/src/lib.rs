@@ -119,6 +119,7 @@ pub mod mysql {
 #[cfg(feature = "sqlite")]
 pub mod sqlite {
     engine_aliases!(sqlx::Sqlite, "SQLite");
+    pub use crate::backend::sqlite::attach_is_disabled;
     pub use sqlx::Sqlite;
 }
 

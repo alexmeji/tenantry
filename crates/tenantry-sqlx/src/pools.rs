@@ -133,6 +133,8 @@ struct Inner<DB: Backend> {
     evictions: AtomicU64,
     /// Signalled whenever a lease ends, so a pool may have become evictable.
     released: Arc<Notify>,
+    /// Set once `Backend::check_server` passed.
+    server_checked: OnceCell<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -430,6 +432,9 @@ impl<DB: Backend> Inner<DB> {
     async fn build(&self, database: &str, deadline: tokio::time::Instant) -> Result<Built<DB>> {
         // Budget first: a build slot is only taken by a build that can proceed, so builds waiting
         // for budget don't keep others (that could evict and go ahead) from building.
+        self.server_checked
+            .get_or_try_init(|| DB::check_server(&self.server))
+            .await?;
         let reservation = self.reserve(deadline).await?;
         let _build_permit = tokio::time::timeout_at(deadline, self.builds.acquire())
             .await
@@ -858,6 +863,7 @@ impl<DB: Backend> TenantPoolsBuilder<DB> {
                 pool_builds: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
                 released: Arc::new(Notify::new()),
+                server_checked: OnceCell::new(),
                 config,
             }),
         })
