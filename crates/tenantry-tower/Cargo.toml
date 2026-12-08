@@ -2,7 +2,7 @@
 name = "tenantry-tower"
 description = "Tower middleware that resolves the tenant of each request for tenantry"
 readme = "../../README.md"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

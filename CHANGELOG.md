@@ -49,6 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SQLite directory could make provisioning and connections use different files. New SQLite
   files are created with mode `0600`.
 
+`tenantry-tower` 0.2.1 only updates its documentation: its examples reserve the application's
+own domains with `DomainResolver::reserve`.
+
 ### Added
 
 - `DomainResolver::reserve`, `CachedStore::invalidate_domain`, `JwtVerifier::try_new` (which
