@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Security
 
 - `PgTenantStore` in 0.1.0 could reuse a retired tenant id. It checked whether an id was retired
@@ -42,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tenant's whole keyspace can be dropped by incrementing it; `ObjectPrefix` (`tenants/acme/`)
   for object stores; `TenantDir` for the local filesystem. Relative keys and paths with `..`,
   empty segments or absolute paths are refused.
+- A Security section in the README: what the library guarantees, what stays the application's
+  responsibility (including how long a tenant change takes to reach every server), and how it
+  is checked.
 - A guide (`guide/`, mdBook), from the first request to a production checklist.
 - Fuzz targets (`fuzz/`), criterion benchmarks for the core, and a weekly workflow with the
   PostgreSQL and MySQL tests, coverage and fuzzing.
@@ -210,5 +215,6 @@ Fixes from an independent security and performance review:
   ping before handing out a connection.
 - RLS policies compute the current tenant once per query instead of once per row.
 
-[Unreleased]: https://github.com/alexmeji/tenantry/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/alexmeji/tenantry/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/alexmeji/tenantry/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/alexmeji/tenantry/releases/tag/v0.1.0

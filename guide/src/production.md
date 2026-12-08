@@ -19,6 +19,8 @@
 **Tenants**
 
 - [ ] The tenant store is wrapped in `CachedStore`, with the invalidation listener on PostgreSQL.
+      On MySQL and SQLite, the TTL is as short as the longest delay you accept before a
+      suspended tenant stops being served everywhere.
 - [ ] You have decided how to handle deleted ids (see [The tenant store](tenant-store.md)).
 - [ ] Background jobs carry a `TenantEnvelope`; spawned tasks use `tenantry::spawn`.
 

@@ -25,7 +25,7 @@ sqlx = { workspace = true, features = ["runtime-tokio", "migrate"] }
 tenantry.workspace = true
 # Not `workspace = true`: older Cargo can't turn off default features of an inherited dependency.
 # The harness doesn't need the tenant store.
-tenantry-sqlx = { path = "../tenantry-sqlx", version = "0.1.0", default-features = false }
+tenantry-sqlx = { path = "../tenantry-sqlx", version = "0.2.0", default-features = false }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]

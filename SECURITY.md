@@ -9,7 +9,8 @@ Until 1.0, only the latest minor release receives fixes.
 
 | Version | Supported |
 |---|---|
-| 0.1.x | yes |
+| 0.2.x | yes |
+| 0.1.x | no: upgrade to 0.2 (0.1.0's `PgTenantStore` could reuse a retired id under a race) |
 
 ## Reporting a vulnerability
 

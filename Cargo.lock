@@ -2632,7 +2632,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "futures-core",
@@ -2649,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-actix"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "actix-web",
  "futures-core",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-axum"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "axum-core",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-diesel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "diesel",
  "diesel-async",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-examples"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2717,7 +2717,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-postgres"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tenantry",
  "thiserror",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-sqlx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-test"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "sqlx",
@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-tower"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",

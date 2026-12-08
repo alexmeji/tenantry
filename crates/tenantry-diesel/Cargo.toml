@@ -13,7 +13,7 @@ categories.workspace = true
 [dependencies]
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
-tenantry = { path = "../tenantry", version = "0.1.0", default-features = false }
+tenantry = { path = "../tenantry", version = "0.2.0", default-features = false }
 tenantry-postgres.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

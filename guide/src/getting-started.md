@@ -11,10 +11,10 @@ The dependencies:
 
 ```toml
 [dependencies]
-tenantry = "0.1"
-tenantry-sqlx = "0.1"
-tenantry-tower = "0.1"
-tenantry-axum = "0.1"
+tenantry = "0.2"
+tenantry-sqlx = "0.2"
+tenantry-tower = "0.2"
+tenantry-axum = "0.2"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "migrate", "macros"] }

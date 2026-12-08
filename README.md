@@ -22,7 +22,7 @@ connection: plain sqlx, SeaORM or raw SQL.
   migrations and fleet runs with bounded concurrency; background jobs that carry their tenant.
 - **Testable.** `tenantry-test` checks *your* code for cross-tenant leaks against a real database.
 
-> **Status: 0.1.** The API may change before 1.0. Requires Rust 1.94+ and Tokio.
+> **Status: 0.2.** The API may change before 1.0. Requires Rust 1.94+ and Tokio.
 
 ## Quickstart
 
@@ -32,10 +32,10 @@ Hotels as tenants, one database each, served by Axum. With PostgreSQL running
 
 ```toml
 [dependencies]
-tenantry = "0.1"
-tenantry-sqlx = "0.1"
-tenantry-tower = "0.1"
-tenantry-axum = "0.1"
+tenantry = "0.2"
+tenantry-sqlx = "0.2"
+tenantry-tower = "0.2"
+tenantry-axum = "0.2"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "migrate", "macros"] }
@@ -224,6 +224,87 @@ async fn rooms_are_isolated() {
 ```
 
 See [`examples/isolation_tests.rs`](examples/isolation_tests.rs).
+
+## Security
+
+Tenant isolation fails silently: a query that lost its tenant returns rows, just the wrong ones.
+So tenantry doesn't rely on application code remembering a filter. Each guarantee below is
+enforced by the library or the database, checked at startup where it can be, and covered by a
+test that fails without it.
+
+### What tenantry guarantees
+
+**Without a tenant, nothing**
+
+- Code outside a tenant scope gets `NoTenant`, never a default database, schema or tenant.
+- Connections that serve no tenant are parked where no tenant's data is: a `search_path` naming
+  a schema that never exists (PostgreSQL), an empty `tenantry_no_tenant` database (MySQL), an
+  empty RLS setting.
+- The context is task-scoped: two concurrent requests can't see each other's tenant, and
+  nothing has to be reset afterwards. It doesn't follow `tokio::spawn` silently; use
+  `tenantry::spawn`.
+
+**Requests**
+
+- A resolver that lets the client pick the tenant (a header or a path) refuses to start without
+  an `Authorizer`. Opting out takes an explicit `allow_untrusted_resolution()`.
+- An unknown tenant and a forbidden one get the same `404`, so tenants can't be enumerated.
+  Error details go to `tracing`, never into responses.
+- Ambiguous hosts are rejected: duplicate `Host` headers, or a `Host` that disagrees with the
+  request's authority. `X-Forwarded-Host` is read only when you trust a proxy explicitly.
+- `JwtVerifier` checks the signature with the algorithms you list (no algorithm switching), the
+  expiry, and the issuer and audience you set. It never prints its key.
+
+**Connections**
+
+- *Database per tenant:* every new connection checks it opened the tenant's database.
+- *Schema per tenant and row-level:* a shared connection is reset when it comes back to the pool
+  (tenant setting cleared, temporary tables and advisory locks dropped). A connection that can't
+  be reset, such as one left inside a transaction or, on MySQL, one with user variables, is
+  closed instead of reused.
+- *Row-level:* the pool refuses a role that bypasses Row-Level Security, policies are created
+  with `FORCE ROW LEVEL SECURITY`, and `rls::audit` lists tenant tables without a policy.
+- *SQLite:* a build that still allows `ATTACH` is refused by `require_attach_disabled()`.
+- *Diesel:* the tenant is set per transaction (`set_config(..., true)`), so it can't outlive it.
+
+**Tenants and shared stores**
+
+- A deleted tenant's id is retired, so a new row-level tenant can't inherit old rows (0.1.0 had
+  a race here; fixed in 0.2.0). Reusing an id is an explicit `release_id` or `allow_id_reuse()`.
+- Cache keys, object keys and paths from `tenantry::scoped` are built from the tenant id, which
+  can't contain `:` or `/`. Relative keys and paths with `..`, empty segments or absolute paths
+  are refused.
+- One tenant can't take every connection: a global budget for per-tenant pools, and
+  `max_connections_per_tenant` for shared pools, fail with `Exhausted` or `TenantBusy` instead
+  of queueing forever.
+
+### What stays your responsibility
+
+- **The authorizer's logic.** tenantry makes sure one runs; it can't know who may act as whom.
+- **Superuser and admin connections.** Migrations, the central database and any pool you open
+  yourself are outside tenantry's isolation.
+- **Data keyed by tenant outside the database**, unless it goes through `tenantry::scoped`:
+  logs, analytics, files you name by hand.
+- **Symbolic links** inside a tenant's directory: `TenantDir` can't see them.
+- **How fast a change reaches every server.** `CachedStore` keeps a tenant for its TTL. An
+  update or a deletion is seen at once by the process that made it; other processes see it when
+  their entry expires, unless they hear about it sooner. On PostgreSQL, install
+  `tenantry_sqlx::invalidation` and run `listen` in every process to propagate changes within
+  milliseconds. On MySQL and SQLite there is no such channel: for changes that must take effect
+  everywhere at once (suspending a tenant, downgrading a plan), use a short TTL or call
+  `CachedStore::invalidate` from your own messaging.
+
+### How it is checked
+
+- Every fix comes with a test that fails without it, and that is verified by reverting the fix.
+- `tenantry-test` runs the same checks against *your* code: writes stay with their tenant, no
+  tenant means no data, and concurrent tenants don't see each other.
+- The parsers that read client input (tenant ids, hosts, resolvers, JWT claims, scoped keys) are
+  fuzzed weekly, with assertions on their properties, not only on crashes.
+- The PostgreSQL and MySQL integration tests run weekly in CI and before every release; every
+  change runs the unit and SQLite tests, `cargo-deny`, and the minimum supported Rust version.
+
+To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 
 ## Crates
 
