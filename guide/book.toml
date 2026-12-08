@@ -1,0 +1,9 @@
+[book]
+title = "The tenantry guide"
+authors = ["tenantry contributors"]
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/alexmeji/tenantry"
+edit-url-template = "https://github.com/alexmeji/tenantry/edit/main/guide/{path}"

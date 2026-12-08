@@ -238,7 +238,8 @@ See [`examples/isolation_tests.rs`](examples/isolation_tests.rs).
 | [`tenantry-actix`](crates/tenantry-actix) | `TenancyMiddleware` and the `CurrentTenant<T>` and `Db` extractors for Actix Web. Same rules as the Tower layer. |
 | [`tenantry-test`](crates/tenantry-test) | The isolation test harness. |
 
-How it works and why: [`docs/design.md`](docs/design.md), and the build journal in
+A step-by-step guide is in [`guide/`](guide/src/SUMMARY.md) (`mdbook serve guide` to read it
+locally). How it works and why: [`docs/design.md`](docs/design.md), and the build journal in
 [`docs/journal`](docs/journal).
 
 ## Contributing

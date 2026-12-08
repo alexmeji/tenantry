@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tenant's whole keyspace can be dropped by incrementing it; `ObjectPrefix` (`tenants/acme/`)
   for object stores; `TenantDir` for the local filesystem. Relative keys and paths with `..`,
   empty segments or absolute paths are refused.
+- A guide (`guide/`, mdBook), from the first request to a production checklist.
 - Fuzz targets (`fuzz/`), criterion benchmarks for the core, and a weekly workflow with the
   PostgreSQL and MySQL tests, coverage and fuzzing.
 
