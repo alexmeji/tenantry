@@ -50,17 +50,24 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 ///
 /// # How many tenants can be active at once
 ///
-/// A tenant's lease lasts as long as its `TenantDb` (usually the whole request, including a
-/// streamed response), whether or not it is running a query. So at most
-/// `global_max_connections / per_tenant_max_connections` tenants can be *active* at the same time:
-/// 20 with the defaults (100 / 5). While that many distinct tenants have requests in flight, a
-/// request for another tenant waits and then gets `Exhausted`, even if every connection is idle.
+/// At most `global_max_connections / per_tenant_max_connections` tenant pools are leased at the
+/// same time: 20 with the defaults (100 / 5). How long a lease lasts decides what that means:
 ///
-/// Size the two numbers for the number of tenants you expect to serve concurrently, not the
-/// number you have. Lower `per_tenant_max_connections` raises the ceiling (a request rarely needs
-/// more than one or two connections). Behind a connection pooler such as PgBouncer, the budget
-/// can be much larger than the server's `max_connections`. When more tenants are active than fit,
-/// pools are evicted and rebuilt on every request, which costs a connect each time.
+/// - **By default, a lease lasts as long as the `TenantDb`** (usually the whole request,
+///   including a streamed response), whether or not it is running a query. So at most 20 tenants
+///   can have requests in flight; a request for another tenant waits and then gets `Exhausted`,
+///   even if every connection is idle.
+/// - **With [`lease_per_connection`](TenantPoolsBuilder::lease_per_connection)**, a lease lasts
+///   only while a connection or transaction from `TenantDb::acquire` or `begin` is out. The limit
+///   becomes 20 tenants *running queries* at once, and any number can have requests in flight.
+///   Pools that aren't in use can be evicted between two queries of one request, so with many
+///   more active tenants than fit, pools are rebuilt more often.
+///
+/// Either way, size the two numbers for the number of tenants you expect to serve concurrently,
+/// not the number you have. Lower `per_tenant_max_connections` raises the ceiling (a request
+/// rarely needs more than one or two connections). Behind a connection pooler such as PgBouncer,
+/// the budget can be much larger than the server's `max_connections`. When more tenants are
+/// active than fit, pools are evicted and rebuilt, which costs a connect each time.
 ///
 /// ```no_run
 /// # async fn example() -> Result<(), tenantry_sqlx::Error> {
@@ -147,6 +154,7 @@ struct Config {
     acquire_timeout: Duration,
     drain_timeout: Duration,
     verify_database: bool,
+    lease_per_connection: bool,
 }
 
 struct Cache<DB: Backend> {
@@ -212,6 +220,11 @@ impl<DB: Backend> TenantPools<DB> {
     /// dropped, and connection errors.
     pub async fn lease<T: TenantWithDatabase + ?Sized>(&self, tenant: &T) -> Result<PoolLease<DB>> {
         self.lease_database(&self.database_name(tenant)?).await
+    }
+
+    /// Whether `TenantDb` leases per connection (see `lease_per_connection`).
+    pub(crate) fn leases_per_connection(&self) -> bool {
+        self.inner.config.lease_per_connection
     }
 
     pub(crate) async fn lease_database(&self, database: &str) -> Result<PoolLease<DB>> {
@@ -752,6 +765,7 @@ impl<DB: Backend> Default for TenantPoolsBuilder<DB> {
                 acquire_timeout: Duration::from_secs(5),
                 drain_timeout: Duration::from_secs(10),
                 verify_database: true,
+                lease_per_connection: false,
             },
             max_concurrent_builds: 8,
         }
@@ -825,6 +839,17 @@ impl<DB: Backend> TenantPoolsBuilder<DB> {
     #[must_use]
     pub fn verify_database(mut self, verify: bool) -> Self {
         self.config.verify_database = verify;
+        self
+    }
+
+    /// Leases a tenant's pool for each connection or transaction instead of for the whole
+    /// `TenantDb` (default off). See "How many tenants can be active at once" on [`TenantPools`].
+    ///
+    /// `TenantDb::pool` still leases for the whole `TenantDb`: the pool it hands out must not be
+    /// closed while code holds it.
+    #[must_use]
+    pub fn lease_per_connection(mut self) -> Self {
+        self.config.lease_per_connection = true;
         self
     }
 

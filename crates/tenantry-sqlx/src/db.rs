@@ -300,10 +300,10 @@ impl<DB: Backend> TenantDb<DB> {
     pub async fn acquire(&self) -> Result<TenantConnection<DB>> {
         match &self.inner.target {
             Target::Database { .. } => {
-                let lease = self.lease().await?;
+                let lease = self.connection_lease().await?;
                 Ok(TenantConnection {
                     conn: lease.pool().acquire().await?,
-                    _lease: Some(lease.clone()),
+                    _lease: Some(lease),
                     _permit: None,
                 })
             }
@@ -351,10 +351,10 @@ impl<DB: Backend> TenantDb<DB> {
     pub async fn begin(&self) -> Result<TenantTransaction<DB>> {
         match &self.inner.target {
             Target::Database { .. } => {
-                let lease = self.lease().await?;
+                let lease = self.connection_lease().await?;
                 Ok(TenantTransaction {
                     tx: lease.pool().begin().await?,
-                    _lease: Some(lease.clone()),
+                    _lease: Some(lease),
                     _permit: None,
                 })
             }
@@ -413,6 +413,19 @@ impl<DB: Backend> TenantDb<DB> {
                 Ok(shared.pool.clone())
             }
         }
+    }
+
+    /// The lease a connection or transaction holds: a fresh one with `lease_per_connection`,
+    /// otherwise the handle's.
+    async fn connection_lease(&self) -> Result<PoolLease<DB>> {
+        if let Target::Database {
+            pools, database, ..
+        } = &self.inner.target
+            && pools.leases_per_connection()
+        {
+            return pools.lease_database(database).await;
+        }
+        self.lease().await.cloned()
     }
 
     async fn lease(&self) -> Result<&PoolLease<DB>> {

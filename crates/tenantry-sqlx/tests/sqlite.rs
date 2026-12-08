@@ -393,3 +393,54 @@ async fn attach_can_be_required_off() {
     }
     drop((alpha, isolation, pools));
 }
+
+/// Three tenants with a request in flight each, and room for two pools.
+async fn three_open_handles(pools: TenantPools) -> Vec<Result<(), Error>> {
+    let isolation = Isolation::from(pools);
+    let migrator = migrator().await;
+    let mut handles = Vec::new();
+    for id in ["alpha", "beta", "gamma"] {
+        isolation.provision(&hotel(id)).await.unwrap();
+        isolation.migrate(&hotel(id), &migrator).await.unwrap();
+        handles.push(isolation.tenant_db(&hotel(id)).unwrap());
+    }
+    let mut results = Vec::new();
+    // Each handle runs one query and stays alive, like a request that isn't finished yet.
+    for db in &handles {
+        let result = async {
+            let mut conn = db.acquire().await?;
+            sqlx::query("SELECT count(*) FROM rooms")
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        }
+        .await;
+        results.push(result);
+    }
+    results
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn by_default_a_lease_lasts_as_long_as_the_handle() {
+    let scratch = Scratch::new();
+    let results = three_open_handles(tight_pools(&scratch.0)).await;
+    assert!(results[0].is_ok() && results[1].is_ok());
+    assert!(matches!(results[2], Err(Error::Exhausted)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leasing_per_connection_serves_more_tenants_than_fit_at_once() {
+    let scratch = Scratch::new();
+    let pools = TenantPools::builder()
+        .directory(&scratch.0)
+        .database_prefix("t_")
+        .global_max_connections(2)
+        .per_tenant_max_connections(1)
+        .acquire_timeout(std::time::Duration::from_millis(500))
+        .lease_per_connection()
+        .build()
+        .unwrap();
+    for result in three_open_handles(pools).await {
+        result.unwrap();
+    }
+}
