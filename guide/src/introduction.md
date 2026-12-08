@@ -30,5 +30,5 @@ This guide walks through a service from the first request to production. The API
 | `tenantry-tower` | `TenancyLayer` for Axum, Tonic and any Tower service. |
 | `tenantry-axum` | Extractors: `CurrentTenant<T>`, `Db`. |
 | `tenantry-actix` | Middleware and extractors for Actix Web. |
-| `tenantry-laravel` | Laravel for Rust: a connection per tenant, made the default for its requests, under a global budget. |
+| `tenantry-laravel` | Laravel for Rust: a connection per tenant, made the default for its requests, under a global budget; provisioning with Laravel migrations and `tenantry:migrate`. |
 | `tenantry-test` | A harness that checks your own code for cross-tenant leaks. |

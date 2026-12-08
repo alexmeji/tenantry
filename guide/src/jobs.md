@@ -32,3 +32,17 @@ fails instead of running with stale data.
 The context lives in a Tokio task-local, which `tokio::spawn` doesn't carry. Use
 `tenantry::spawn`, `tenantry::spawn_blocking`, or `.in_current_tenant()` on a future, to run new
 tasks as the current tenant.
+
+`Tenancy` starts tasks of its own too: `create` runs the `Created` listeners in one, so a creation
+that has started finishes even if the caller is cancelled, and a fleet run gives each tenant one.
+They carry the tenant scope. If your framework keeps its own context in task-locals as well, have
+`Tenancy` start them with the framework's spawn function, so listeners and fleet work run inside
+it:
+
+```rust,ignore
+let tenancy = Tenancy::builder(store)
+    .spawner(|task| my_framework::spawn(task))
+    .build();
+```
+
+`tenantry-laravel` provides one: `.spawner(tenantry_laravel::spawn)`.

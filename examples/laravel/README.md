@@ -127,6 +127,24 @@ No tenant id, no filter: the default connection is the hotel's.
 Keep the hotels' migrations in their own directory, and let a `TenantProvisioner` create and
 migrate each new hotel's database:
 
+```mermaid
+sequenceDiagram
+    participant App as Your code
+    participant T as Tenancy
+    participant P as TenantProvisioner
+    participant DB as Database server
+    App->>T: create(hotel)
+    T->>T: store the hotel
+    T->>P: Created
+    P->>DB: CREATE DATABASE hotel_acme
+    P->>DB: take the migration lock
+    P->>DB: run the tenant migrations
+    P->>DB: release the lock
+    P-->>T: Ok
+    T-->>App: Ok: the database exists and is migrated
+    Note over P,DB: If a step fails, the database is dropped,<br/>the hotel is removed, and create returns the error.
+```
+
 ```rust
 laravel::db::migrations!(fn tenant_migrations = "database/tenant_migrations");
 
