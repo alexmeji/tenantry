@@ -98,6 +98,27 @@ First release, 0.1.0, prepared but not yet published.
 - `tenantry-axum`: `Db<DB = Postgres>` extracts the `TenantDb` of any engine.
 - `tenantry-test`: the harness runs on every engine (features `postgres`, `mysql`, `sqlite`).
 - Example `engines`: one axum app on MySQL (database and schema per tenant) and SQLite.
+- Core: optional `serde` feature for `TenantId`; deserializing validates.
+- `docker-compose.yml` with PostgreSQL 17 and MySQL 8.4 for the integration tests, run
+  locally (see Contributing in the README).
+- Examples: `core_only`, `tower_hello`, `axum_sqlx` (one app on all three isolation strategies),
+  `seaorm` (SeaORM on all three, with no ORM-specific integration), `fleet` (migrating and running code
+  for every tenant), `jobs` (a queue with tenant envelopes), `isolation_tests` (the harness on
+  application code), `engines` (one app on MySQL and SQLite), and `quickstart` (the README's
+  code).
+- CI: rustfmt, clippy, unit and SQLite tests on Linux and macOS, docs, MSRV 1.94, builds of
+  every example, and the crates built with each engine feature alone.
+- Core: `CachedStore`, a `TenantStore` wrapper that caches lookups for a TTL, forgets deleted
+  tenants (also as a `Listener`), and never caches misses.
+- Core: `JwtVerifier` (feature `jwt-jsonwebtoken`), a ready-made `TokenVerifier` for JWTs that reads
+  the tenant from a claim.
+- `tenantry-sqlx`: `max_connections_per_tenant(n)` on shared pools, with `Error::TenantBusy`.
+- `tenantry-sqlx`: `TenantPoolsBuilder::lease_per_connection()`, so a tenant's pool is leased
+  per connection or transaction instead of for the whole `TenantDb`.
+- `tenantry-sqlx`: `require_attach_disabled()` for SQLite, and `sqlite::attach_is_disabled()`.
+- `tenantry-sqlx`: `PgTenantStore::allow_id_reuse` and `release_id`.
+- Every crate's docs.rs page shows which feature each item needs. `cargo-deny` in CI, and a
+  release workflow (release-plz with `cargo-semver-checks`) that stays off until enabled.
 
 ### Security
 
@@ -116,6 +137,11 @@ Fixes from an independent security and performance review:
 - `TenantPoolsBuilder`'s `Debug` output no longer contains passwords.
 - `SubdomainResolver`: a central domain is never a tenant, and the longest central domain wins. A
   `Host` that is an IP literal beside a domain in the request target is rejected as ambiguous.
+- `PgTenantStore` doesn't reuse a deleted tenant's id (`StoreError::Retired`): a new tenant
+  under an old id would see the old tenant's rows in row-level mode. Its setup SQL adds a
+  `tenant_retired_ids` table.
+- MySQL schema per tenant closes shared connections that set user variables. The pool's user
+  needs `SELECT` on `performance_schema.user_variables_by_thread`, or `allow_user_variables()`.
 
 ### Fixed
 
@@ -133,13 +159,3 @@ Fixes from an independent security and performance review:
 - `TenantDb::begin` on shared pools skips setting the tenant twice, and shared pools skip the
   ping before handing out a connection.
 - RLS policies compute the current tenant once per query instead of once per row.
-- Core: optional `serde` feature for `TenantId`; deserializing validates.
-- `docker-compose.yml` with PostgreSQL 17 and MySQL 8.4 for the integration tests, run
-  locally (see Contributing in the README).
-- Examples: `core_only`, `tower_hello`, `axum_sqlx` (one app on all three isolation strategies),
-  `seaorm` (SeaORM on all three, with no ORM-specific integration), `fleet` (migrating and running code
-  for every tenant), `jobs` (a queue with tenant envelopes), `isolation_tests` (the harness on
-  application code), `engines` (one app on MySQL and SQLite), and `quickstart` (the README's
-  code).
-- CI: rustfmt, clippy, unit and SQLite tests on Linux and macOS, docs, MSRV 1.94, builds of
-  every example, and the crates built with each engine feature alone.

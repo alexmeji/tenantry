@@ -141,6 +141,20 @@ Row-level mode refuses to start with a role that bypasses RLS, and `rls::audit` 
 tables without a policy. Behind PgBouncer in transaction mode, use `transaction_pooler()`: only
 transactions are allowed, with a setting local to each one.
 
+For production:
+
+- **Database per tenant** leases a tenant's pool for the whole request by default, so
+  `global_max_connections / per_tenant_max_connections` tenants (20 by default) can have requests
+  in flight. `lease_per_connection()` leases per query instead. See the `TenantPools` docs.
+- **Shared pools** (schema per tenant, row-level) serve every tenant from one pool;
+  `max_connections_per_tenant(n)` stops one busy tenant from taking all of it.
+- **`CachedStore`** keeps resolved tenants for a TTL, so a request doesn't query the tenant
+  store every time.
+- **`PgTenantStore`** doesn't reuse a deleted tenant's id, so a new row-level tenant can't inherit
+  old rows.
+- **Tokens:** `BearerTokenResolver` takes any `TokenVerifier`; the `jwt-jsonwebtoken` feature
+  adds a ready-made `JwtVerifier`.
+
 ### Engines
 
 PostgreSQL is the default. MySQL and SQLite are behind the `mysql` and `sqlite` features of
@@ -155,6 +169,12 @@ PostgreSQL is the default. MySQL and SQLite are behind the `mysql` and `sqlite` 
 Row-level isolation is PostgreSQL only: MySQL and SQLite can't enforce it in the database, and a
 filter that every query has to remember isn't isolation. On MySQL, connections that serve no
 tenant sit on an empty `tenantry_no_tenant` database, so an unqualified table name fails.
+
+- **MySQL schema per tenant** closes connections that set user variables, which MySQL can't
+  clear. The pool's user needs `GRANT SELECT ON performance_schema.user_variables_by_thread`.
+- **SQLite:** a tenant's SQL could `ATTACH` another tenant's file. Build SQLite without it
+  (`LIBSQLITE3_FLAGS="-DSQLITE_MAX_ATTACHED=0"`) and call `require_attach_disabled()`, which
+  refuses to start on a build that still has it.
 [`examples/engines.rs`](examples/engines.rs) runs one axum app on MySQL and SQLite.
 
 ## Using an ORM
