@@ -35,6 +35,8 @@ mod backend;
 mod db;
 mod error;
 mod fleet;
+#[cfg(all(feature = "store", feature = "postgres"))]
+pub mod invalidation;
 pub mod metrics;
 mod pools;
 mod provision;
