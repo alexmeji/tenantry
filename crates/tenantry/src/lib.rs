@@ -27,6 +27,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod bootstrap;
+mod cache;
 mod context;
 pub mod database;
 mod error;
@@ -41,6 +42,7 @@ mod tenancy;
 mod tenant;
 
 pub use bootstrap::Bootstrapper;
+pub use cache::CachedStore;
 pub use context::{ContextBuilder, TenantContext, current, current_tenant, try_current};
 pub use error::{BoxError, StoreError, TenancyError};
 pub use event::{EndReason, Listener, TenancyEvent};
