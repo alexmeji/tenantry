@@ -254,11 +254,7 @@ impl<O: Clone> AdminConfig<O> {
             "an admin URL or admin options are required",
         ))??;
         if let Some(template) = &self.template {
-            tenantry::database::object_name(
-                "",
-                &TenantId::from(0_u64),
-                &tenantry::database::DatabaseLocation::Named(template.clone()),
-            )?;
+            tenantry::database::validate_name(template)?;
         }
         let tenant = self.tenant.unwrap_or_else(|| admin.clone());
         Ok((admin, tenant, self.template))

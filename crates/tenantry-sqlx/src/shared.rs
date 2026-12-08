@@ -307,11 +307,7 @@ impl<DB: Backend> SharedPoolBuilder<DB, SchemaMarker> {
     pub(crate) async fn build_schema(self) -> Result<SchemaPerTenant<DB>> {
         tenantry::database::validate_prefix(&self.prefix)?;
         for schema in &self.extra_search_path {
-            tenantry::database::object_name(
-                "",
-                &tenantry::TenantId::from(0_u64),
-                &tenantry::database::DatabaseLocation::Named(schema.clone()),
-            )?;
+            tenantry::database::validate_name(schema)?;
         }
         let shared = self.connect(Mode::Schema).await?;
         Ok(SchemaPerTenant {

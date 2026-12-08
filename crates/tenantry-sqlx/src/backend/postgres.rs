@@ -375,8 +375,23 @@ impl SharedPoolBuilder<Postgres, SchemaMarker> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidName`] for a bad prefix or extra schema, and connection errors.
+    /// [`Error::Config`] if a `tenantry_no_tenant` schema exists: connections without a tenant
+    /// use it as their `search_path`, counting on it not to exist, so its tables would be visible
+    /// to code that forgot the tenant. [`Error::InvalidName`] for a bad prefix or extra schema,
+    /// and connection errors.
     pub async fn build(self) -> Result<SchemaPerTenant<Postgres>> {
-        self.build_schema().await
+        let schemas = self.build_schema().await?;
+        let exists: bool = sqlx::query_scalar(sql::SCHEMA_EXISTS)
+            .bind(sql::NO_TENANT_SCHEMA)
+            .fetch_one(schemas.pool())
+            .await?;
+        if exists {
+            schemas.pool().close().await;
+            return Err(Error::Config(
+                "a `tenantry_no_tenant` schema exists: drop it, connections without a tenant \
+                 rely on it not existing",
+            ));
+        }
+        Ok(schemas)
     }
 }

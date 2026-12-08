@@ -5,8 +5,30 @@
 mod common;
 
 use common::{Hotel, hotel};
+use sqlx::Connection as _;
 use tenantry::{InMemoryStore, Tenancy};
+use tenantry_sqlx::DatabaseLocation;
 use tenantry_sqlx::{Error, Isolation, Provisioner, SchemaPerTenant, SqlxBootstrapper, TenantDb};
+
+/// A tenant whose schema has an explicit name.
+#[derive(Clone)]
+struct Named(Hotel, String);
+
+impl tenantry::Tenant for Named {
+    fn id(&self) -> &tenantry::TenantId {
+        &self.0.id
+    }
+}
+
+impl tenantry_sqlx::TenantWithDatabase for Named {
+    fn database(&self) -> DatabaseLocation {
+        DatabaseLocation::Named(self.1.clone())
+    }
+}
+
+fn hotel_named(name: &str) -> Named {
+    Named(hotel("legacy"), name.to_owned())
+}
 
 async fn setup() -> Option<(sqlx::PgPool, String, SchemaPerTenant)> {
     let options = common::admin_options()?;
@@ -363,5 +385,39 @@ async fn temporary_tables_and_advisory_locks_do_not_outlive_the_tenant() {
 
     drop(tenancy);
     schemas.pool().close().await;
+    common::drop_databases(&admin, &database).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reserved_names_are_refused() {
+    let Some((admin, database, schemas)) = setup().await else {
+        return;
+    };
+    let isolation = Isolation::from(schemas.clone());
+    // `public` would be shared by everyone, and dropping it with the tenant destroys it.
+    assert!(matches!(
+        isolation.provision(&hotel_named("public")).await,
+        Err(Error::InvalidName(_))
+    ));
+    assert!(matches!(
+        isolation
+            .provision(&hotel_named("tenantry_no_tenant"))
+            .await,
+        Err(Error::InvalidName(_))
+    ));
+    schemas.pool().close().await;
+
+    // A schema in the place of the no-tenant search path would be every tenantless connection's.
+    let options = common::admin_options().unwrap().database(&database);
+    let mut conn = sqlx::PgConnection::connect_with(&options).await.unwrap();
+    sqlx::raw_sql("CREATE SCHEMA tenantry_no_tenant")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(matches!(
+        SchemaPerTenant::builder(options).build().await,
+        Err(Error::Config(_))
+    ));
+    conn.close().await.unwrap();
     common::drop_databases(&admin, &database).await;
 }
