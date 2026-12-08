@@ -60,6 +60,13 @@ async fn drop_db(pool: &MySqlPool, database: &str) -> Result<()> {
     Ok(())
 }
 
+/// `ER_BAD_DB_ERROR` (no such database) or `ER_DBACCESS_DENIED_ERROR` (no access to it).
+fn is_missing_database(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|e| e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        .is_some_and(|e| matches!(e.number(), 1044 | 1049))
+}
+
 impl super::sealed::Sealed for MySql {}
 
 impl Backend for MySql {
@@ -160,19 +167,39 @@ impl Backend for MySql {
     ) -> BoxFuture<'c, std::result::Result<(), sqlx::Error>> {
         // `USE` lasts for the session: MySQL can't scope it to a transaction. The pool's
         // `after_release` hook switches the connection back to the empty database.
-        let database = setting.map_or(NO_TENANT_DATABASE, String::as_str);
+        let database = setting
+            .map_or(NO_TENANT_DATABASE, String::as_str)
+            .to_owned();
         // `USE` isn't allowed through prepared statements, hence the text protocol.
-        let statement = format!("USE {}", quote(database));
+        let statement = format!("USE {}", quote(&database));
         Box::pin(async move {
             // MySQL resolves table names when a statement is *prepared*, against the database in
             // use then, and sqlx caches prepared statements per connection. A statement prepared
             // for one tenant would keep reading that tenant's tables after `USE other`. So the
             // cache goes whenever the database changes; within a tenant scope it still works.
             conn.clear_cached_statements().await?;
-            sqlx::raw_sql(AssertSqlSafe(statement))
-                .execute(conn)
+            match sqlx::raw_sql(AssertSqlSafe(statement))
+                .execute(&mut *conn)
                 .await
-                .map(drop)
+            {
+                Ok(_) => Ok(()),
+                // The tenant's database is missing or off-limits (a tenant not yet provisioned,
+                // or being dropped). Failing here would make sqlx reconnect over and over until
+                // the acquire timeout, holding a slot of the pool every tenant shares. Stay on
+                // the empty database instead: the tenant's queries fail, nobody else waits.
+                Err(err) if setting.is_some() && is_missing_database(&err) => {
+                    tracing::warn!(
+                        database,
+                        error = &err as &dyn std::error::Error,
+                        "tenant database unavailable; the connection stays on the empty database"
+                    );
+                    sqlx::raw_sql(AssertSqlSafe(format!("USE {}", quote(NO_TENANT_DATABASE))))
+                        .execute(&mut *conn)
+                        .await
+                        .map(drop)
+                }
+                Err(err) => Err(err),
+            }
         })
     }
 

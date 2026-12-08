@@ -448,3 +448,51 @@ async fn an_abandoned_transaction_is_rolled_back_not_handed_on() {
     schemas.pool().close().await;
     drop_databases(&admin, &prefix).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_without_a_database_does_not_stall_the_others() {
+    let prefix = common::unique_prefix();
+    let Some((admin, schemas)) = schema_setup(&prefix).await else {
+        return;
+    };
+    let isolation = Isolation::from(schemas.clone());
+    let migrator = migrator().await;
+    isolation.provision(&hotel("real")).await.unwrap();
+    isolation.migrate(&hotel("real"), &migrator).await.unwrap();
+    // `ghost` is a known tenant whose database was never created.
+    let tenancy = Tenancy::builder(InMemoryStore::with_tenants([hotel("real"), hotel("ghost")]))
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(isolation.clone()))
+        .build();
+
+    let started = std::time::Instant::now();
+    let ghosts: Vec<_> = (0..2)
+        .map(|_| {
+            let tenancy = tenancy.clone();
+            tokio::spawn(async move {
+                tenancy
+                    .run(hotel("ghost"), async {
+                        let pool = TenantDb::current().unwrap().pool().await.unwrap();
+                        sqlx::query("SELECT name FROM rooms").fetch_all(&pool).await
+                    })
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    let real = tenancy.run(hotel("real"), rooms()).await.unwrap();
+    assert!(real.is_empty());
+    for ghost in ghosts {
+        // Fails closed: the ghost's connection sits on the empty database.
+        assert!(ghost.await.unwrap().is_err());
+    }
+    // Well under the 5s acquire timeout the pool would otherwise burn.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+
+    drop(tenancy);
+    schemas.pool().close().await;
+    drop_databases(&admin, &prefix).await;
+}
