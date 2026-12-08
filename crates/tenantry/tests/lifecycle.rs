@@ -285,3 +285,50 @@ async fn delete_unknown_tenant_is_not_found() {
         Err(TenancyError::NotFound)
     ));
 }
+
+/// A `Created` listener that takes a while, like provisioning a database.
+struct SlowProvisioning {
+    fail: bool,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl tenantry::Listener for SlowProvisioning {
+    async fn handle(&self, event: &tenantry::TenancyEvent<'_>) -> Result<(), tenantry::BoxError> {
+        if let tenantry::TenancyEvent::Created { .. } = event {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err("provisioning failed".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_create_still_finishes_or_rolls_back() {
+    for fail in [false, true] {
+        let finished = std::sync::Arc::default();
+        let tenancy = Tenancy::builder(store(&[]))
+            .listener(SlowProvisioning {
+                fail,
+                finished: std::sync::Arc::clone(&finished),
+            })
+            .build();
+
+        // The caller gives up mid-provisioning, as a disconnected client would.
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(50), tenancy.create(hotel("acme"))).await;
+        assert!(cancelled.is_err());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "provisioning was cut short"
+        );
+        let stored = tenancy.store().find(&id("acme")).await.unwrap().is_some();
+        // Stored if and only if provisioning succeeded: never a tenant without its resources.
+        assert_eq!(stored, !fail);
+    }
+}

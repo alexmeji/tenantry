@@ -243,6 +243,10 @@ impl<S: TenantStore> Tenancy<S> {
     /// tenant's database), the tenant is deleted from the store again and the error is returned.
     /// Listeners that create external resources should clean up after themselves when they fail.
     ///
+    /// Once the tenant is inserted, creation runs to the end in its own task, even if the caller
+    /// is cancelled (a client disconnecting mid-signup): it either completes or rolls back, and
+    /// never leaves a stored tenant whose `Created` listeners didn't run.
+    ///
     /// # Errors
     ///
     /// [`TenancyError::Listener`] if a `Creating` or `Created` listener fails, and
@@ -250,23 +254,34 @@ impl<S: TenantStore> Tenancy<S> {
     pub async fn create(&self, tenant: S::Tenant) -> Result<(), TenancyError> {
         self.dispatch(&TenancyEvent::Creating { tenant: &tenant })
             .await?;
-        self.inner.store.insert(&tenant).await?;
-
-        if let Err(err) = self
-            .dispatch(&TenancyEvent::Created { tenant: &tenant })
-            .await
-        {
-            tracing::warn!(tenant = %tenant.id(), "tenant creation failed after insert, rolling back");
-            if let Err(rollback) = self.inner.store.delete(tenant.id()).await {
-                tracing::error!(
-                    tenant = %tenant.id(),
-                    error = &rollback as &dyn std::error::Error,
-                    "could not roll back the tenant record"
-                );
+        let this = self.clone();
+        let finish = crate::spawn(async move {
+            this.inner.store.insert(&tenant).await?;
+            if let Err(err) = this
+                .dispatch(&TenancyEvent::Created { tenant: &tenant })
+                .await
+            {
+                tracing::warn!(tenant = %tenant.id(), "tenant creation failed after insert, rolling back");
+                if let Err(rollback) = this.inner.store.delete(tenant.id()).await {
+                    tracing::error!(
+                        tenant = %tenant.id(),
+                        error = &rollback as &dyn std::error::Error,
+                        "could not roll back the tenant record"
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
+            Ok(())
+        });
+        match finish.await {
+            Ok(result) => result,
+            Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+            // Only when the runtime shuts down under the task.
+            Err(join) => Err(TenancyError::Listener {
+                event: "created",
+                source: Box::new(join),
+            }),
         }
-        Ok(())
     }
 
     /// Deletes a tenant: fires `Deleting`, deletes it from the store, fires `Deleted`.
