@@ -449,3 +449,30 @@ fn the_builder_does_not_print_credentials() {
     assert!(!printed.contains("SuperSecretPg"), "{printed}");
     assert!(!printed.contains("AnotherSecret"), "{printed}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiters_on_an_unreachable_server_fail_together() {
+    // Nothing listens on port 1: every connection attempt is refused, and sqlx retries until the
+    // acquire timeout.
+    let pools = TenantPools::builder()
+        .admin_url("postgres://user:pass@127.0.0.1:1/postgres")
+        .acquire_timeout(std::time::Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let waiters: Vec<_> = (0..5)
+        .map(|_| {
+            let pools = pools.clone();
+            tokio::spawn(async move { pools.lease(&common::hotel("down")).await.map(drop) })
+        })
+        .collect();
+    for waiter in waiters {
+        assert!(waiter.await.unwrap().is_err());
+    }
+    // Not one timeout per waiter in turn.
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+}

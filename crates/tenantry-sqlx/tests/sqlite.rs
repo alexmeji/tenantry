@@ -241,3 +241,117 @@ async fn a_cancelled_drop_does_not_lock_the_tenant_out() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+fn tight_pools(dir: &Path) -> TenantPools {
+    TenantPools::builder()
+        .directory(dir)
+        .database_prefix("t_")
+        .global_max_connections(2)
+        .per_tenant_max_connections(1)
+        .acquire_timeout(std::time::Duration::from_millis(500))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiters_for_a_full_budget_all_give_up_within_the_timeout() {
+    let scratch = Scratch::new();
+    // One build at a time: waiters must not queue for it one timeout after another.
+    let pools = TenantPools::builder()
+        .directory(&scratch.0)
+        .database_prefix("t_")
+        .global_max_connections(2)
+        .per_tenant_max_connections(1)
+        .max_concurrent_pool_builds(1)
+        .acquire_timeout(std::time::Duration::from_millis(500))
+        .build()
+        .unwrap();
+    for i in 0..12 {
+        pools
+            .create_database(&hotel(&format!("w{i}")))
+            .await
+            .unwrap();
+    }
+    // Two leased (idle but pinned) pools fill the budget.
+    let _held = (
+        pools.lease(&hotel("w0")).await.unwrap(),
+        pools.lease(&hotel("w1")).await.unwrap(),
+    );
+    let started = std::time::Instant::now();
+    let waiters: Vec<_> = (2..12)
+        .map(|i| {
+            let pools = pools.clone();
+            tokio::spawn(async move { pools.lease(&hotel(&format!("w{i}"))).await.map(drop) })
+        })
+        .collect();
+    for waiter in waiters {
+        assert!(matches!(waiter.await.unwrap(), Err(Error::Exhausted)));
+    }
+    // Each waiter gets one timeout in total, not one per step or per waiter ahead of it.
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1200),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_lease_wakes_a_waiter_at_once() {
+    let scratch = Scratch::new();
+    let pools = TenantPools::builder()
+        .directory(&scratch.0)
+        .database_prefix("t_")
+        .global_max_connections(1)
+        .per_tenant_max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    pools.create_database(&hotel("a")).await.unwrap();
+    pools.create_database(&hotel("b")).await.unwrap();
+    let held = pools.lease(&hotel("a")).await.unwrap();
+    let waiter = {
+        let pools = pools.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            pools.lease(&hotel("b")).await.unwrap();
+            started.elapsed()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(held);
+    let waited = waiter.await.unwrap();
+    assert!(
+        waited < std::time::Duration::from_millis(1000),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_kept_beyond_its_lease_does_not_hang_eviction() {
+    let scratch = Scratch::new();
+    let pools = tight_pools(&scratch.0);
+    for id in ["kept", "x", "y"] {
+        pools.create_database(&hotel(id)).await.unwrap();
+    }
+    // Misuse: a connection from a clone of the pool, held after the lease is gone.
+    let lease = pools.lease(&hotel("kept")).await.unwrap();
+    let escaped = lease.pool().clone();
+    let held = escaped.acquire().await.unwrap();
+    drop(lease);
+
+    // Leasing two others has to evict `kept`. That must not wait for the held connection
+    // forever: it fails within the timeout instead (the budget stays taken until the connection
+    // really closes).
+    let started = std::time::Instant::now();
+    let x = pools.lease(&hotel("x")).await.unwrap();
+    let y = tokio::time::timeout(std::time::Duration::from_secs(3), pools.lease(&hotel("y")))
+        .await
+        .expect("eviction hung on a connection held outside the lease");
+    assert!(matches!(y, Err(Error::Exhausted)), "{y:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    // Once the connection goes back, its budget returns and `y` can be served.
+    drop(held);
+    drop(x);
+    pools.lease(&hotel("y")).await.unwrap();
+}

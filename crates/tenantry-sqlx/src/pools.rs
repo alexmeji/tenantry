@@ -10,12 +10,12 @@ use sqlx::Pool;
 use sqlx::migrate::Migrator;
 use sqlx::pool::PoolOptions;
 use tenantry::database::{TenantWithDatabase, validate_prefix};
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
 
-/// How long to wait between checks while waiting for budget or for a pool to drain.
+/// How long to wait between checks while waiting for a pool to drain.
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// One connection pool per tenant database, under a global connection budget.
@@ -44,6 +44,23 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// If every pool is in use, a new tenant waits up to the acquire timeout and then gets
 /// [`Error::Exhausted`](crate::Error::Exhausted): explicit back-pressure rather than an unbounded
 /// number of connections.
+///
+/// The acquire timeout bounds the whole wait of a lease (for another task's build of the same
+/// pool, for budget, for a build slot, and for connecting), not each step.
+///
+/// # How many tenants can be active at once
+///
+/// A tenant's lease lasts as long as its `TenantDb` (usually the whole request, including a
+/// streamed response), whether or not it is running a query. So at most
+/// `global_max_connections / per_tenant_max_connections` tenants can be *active* at the same time:
+/// 20 with the defaults (100 / 5). While that many distinct tenants have requests in flight, a
+/// request for another tenant waits and then gets `Exhausted`, even if every connection is idle.
+///
+/// Size the two numbers for the number of tenants you expect to serve concurrently, not the
+/// number you have. Lower `per_tenant_max_connections` raises the ceiling (a request rarely needs
+/// more than one or two connections). Behind a connection pooler such as PgBouncer, the budget
+/// can be much larger than the server's `max_connections`. When more tenants are active than fit,
+/// pools are evicted and rebuilt on every request, which costs a connect each time.
 ///
 /// ```no_run
 /// # async fn example() -> Result<(), tenantry_sqlx::Error> {
@@ -114,6 +131,8 @@ struct Inner<DB: Backend> {
     reaper_started: AtomicBool,
     pool_builds: AtomicU64,
     evictions: AtomicU64,
+    /// Signalled whenever a lease ends, so a pool may have become evictable.
+    released: Arc<Notify>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +168,8 @@ struct Slot<DB: Backend> {
     /// Milliseconds since `Inner::epoch`, for LRU ordering.
     last_used: AtomicU64,
     built: OnceCell<Built<DB>>,
+    /// `Inner::released`, to wake budget waiters when a lease ends.
+    released: Arc<Notify>,
 }
 
 struct Built<DB: Backend> {
@@ -203,14 +224,28 @@ impl<DB: Backend> TenantPools<DB> {
                     database: database.to_owned(),
                     last_used: AtomicU64::new(0),
                     built: OnceCell::new(),
+                    released: Arc::clone(&self.inner.released),
                 })
             }))
         };
+        // One deadline for everything a lease may wait on: another task's build of this pool,
+        // budget, a build slot, connecting. Without it each waiter could spend a full timeout on
+        // every step, and waiters on a failing build would retry it one after another.
+        let deadline = tokio::time::Instant::now() + self.inner.config.acquire_timeout;
         // Concurrent first leases of the same database all wait on this one build.
-        let built = slot
-            .built
-            .get_or_try_init(|| self.inner.build(&slot.database))
-            .await?;
+        let built = match tokio::time::timeout_at(
+            deadline,
+            slot.built
+                .get_or_try_init(|| self.inner.build(&slot.database, deadline)),
+        )
+        .await
+        {
+            Ok(built) => built?,
+            Err(_elapsed) => {
+                tracing::warn!(database, "tenant pool not ready within the acquire timeout");
+                return Err(Error::Exhausted);
+            }
+        };
         let pool = built.pool.clone();
         let lease = PoolLease {
             slot,
@@ -392,13 +427,14 @@ impl<DB: Backend> Inner<DB> {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    async fn build(&self, database: &str) -> Result<Built<DB>> {
-        let _build_permit = self
-            .builds
-            .acquire()
+    async fn build(&self, database: &str, deadline: tokio::time::Instant) -> Result<Built<DB>> {
+        // Budget first: a build slot is only taken by a build that can proceed, so builds waiting
+        // for budget don't keep others (that could evict and go ahead) from building.
+        let reservation = self.reserve(deadline).await?;
+        let _build_permit = tokio::time::timeout_at(deadline, self.builds.acquire())
             .await
+            .map_err(|_| Error::Exhausted)?
             .map_err(|_| Error::Config("pool build limiter closed"))?;
-        let reservation = self.reserve().await?;
 
         let mut options = PoolOptions::<DB>::new()
             .max_connections(self.config.per_tenant)
@@ -443,32 +479,39 @@ impl<DB: Backend> Inner<DB> {
     }
 
     /// Reserves one pool's worth of the budget, evicting idle pools if needed.
-    async fn reserve(&self) -> Result<OwnedSemaphorePermit> {
+    async fn reserve(&self, deadline: tokio::time::Instant) -> Result<OwnedSemaphorePermit> {
         let n = self.config.per_tenant;
-        let deadline = Instant::now() + self.config.acquire_timeout;
         loop {
+            // Registered before looking for an idle pool, so a lease ending in between still
+            // wakes us.
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+
             if let Ok(permit) = Arc::clone(&self.budget).try_acquire_many_owned(n) {
                 return Ok(permit);
             }
             if let Some(slot) = self.take_idle(None) {
-                self.close(slot).await;
+                // Closing runs on its own: the budget comes back when it finishes.
+                self.close(slot);
                 continue;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                tracing::warn!(
-                    budget = self.config.global_max,
-                    "connection budget exhausted"
-                );
-                return Err(Error::Exhausted);
-            }
-            // Wait for budget to come back, but wake up regularly: a pool in use now may become
-            // idle (and evictable) before anyone returns budget.
-            let wait = (deadline - now).min(POLL_INTERVAL);
-            if let Ok(Ok(permit)) =
-                tokio::time::timeout(wait, Arc::clone(&self.budget).acquire_many_owned(n)).await
-            {
-                return Ok(permit);
+            // Wait for budget to come back, or for a lease to end (its pool may now be
+            // evictable), until the deadline.
+            tokio::select! {
+                permit = Arc::clone(&self.budget).acquire_many_owned(n) => {
+                    if let Ok(permit) = permit {
+                        return Ok(permit);
+                    }
+                }
+                () = &mut released => {}
+                () = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!(
+                        budget = self.config.global_max,
+                        "connection budget exhausted"
+                    );
+                    return Err(Error::Exhausted);
+                }
             }
         }
     }
@@ -490,26 +533,37 @@ impl<DB: Backend> Inner<DB> {
         cache.slots.remove(&database)
     }
 
-    /// Closes an evicted slot's pool, then releases its budget.
-    async fn close(&self, slot: Arc<Slot<DB>>) {
+    /// Closes an evicted slot's pool in the background, and releases its budget once every
+    /// connection is closed.
+    ///
+    /// In the background because closing waits for checked-out connections: code that kept a
+    /// clone of the pool beyond its lease would otherwise hang whoever is evicting. The budget
+    /// stays held until the connections are really gone, so the server limit still holds.
+    fn close(&self, slot: Arc<Slot<DB>>) -> Option<tokio::task::JoinHandle<()>> {
         // The slot is out of the cache and had no leases, so this is the last reference.
         let Ok(slot) = Arc::try_unwrap(slot) else {
             tracing::error!("evicted tenant pool is still referenced; leaving it to close on drop");
-            return;
+            return None;
         };
-        if let Some(built) = slot.built.into_inner() {
+        let built = slot.built.into_inner()?;
+        self.evictions.fetch_add(1, Ordering::Relaxed);
+        let database = slot.database;
+        Some(tokio::spawn(async move {
+            // Bind the whole `Built`: the block would otherwise capture only `built.pool`, and
+            // the reservation would be returned before the pool is closed.
+            let built = built;
             built.pool.close().await;
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(database = %slot.database, "tenant pool closed");
+            tracing::debug!(database, "tenant pool closed");
             // `built` drops here, returning its reservation to the budget.
-        }
+            drop(built);
+        }))
     }
 
     async fn reap_idle(&self) {
         let ttl = u64::try_from(self.config.pool_idle_ttl.as_millis()).unwrap_or(u64::MAX);
         let cutoff = self.now_ms().saturating_sub(ttl);
         while let Some(slot) = self.take_idle(Some(cutoff)) {
-            self.close(slot).await;
+            self.close(slot);
         }
     }
 
@@ -526,7 +580,14 @@ impl<DB: Backend> Inner<DB> {
                 }
             };
             if let Some(slot) = taken {
-                self.close(slot).await;
+                // The database is about to be dropped: wait for the pool to really close.
+                if let Some(closing) = self.close(slot) {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(left, closing).await {
+                        Ok(_) => {}
+                        Err(_) => return Err(Error::Busy),
+                    }
+                }
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -612,6 +673,8 @@ impl<DB: Backend> Drop for PoolLease<DB> {
         // Recency is "last released", so a pool used by a long request isn't the first evicted
         // right after.
         self.touch();
+        // Someone waiting for budget may now be able to evict this pool.
+        self.slot.released.notify_waiters();
     }
 }
 
@@ -794,6 +857,7 @@ impl<DB: Backend> TenantPoolsBuilder<DB> {
                 reaper_started: AtomicBool::new(false),
                 pool_builds: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
+                released: Arc::new(Notify::new()),
                 config,
             }),
         })
