@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tenantry::resolve::gate`: `Gate`, `Decision` and `Rejection`, the request rules every web
   integration shares.
 - `tenantry-actix`: `TenancyMiddleware`, `CurrentTenant<T>` and `Db` for Actix Web.
+- `tenantry-diesel`: `TenantPool` for Diesel on PostgreSQL, with schema-per-tenant and
+  row-level strategies. Tenant queries run in `transaction`, which sets the tenant with a
+  transaction-local `set_config`, so nothing can outlive the transaction. `build` refuses a role
+  that bypasses Row-Level Security.
 - `tenantry::scoped`: per-tenant names in shared stores, each with a bootstrapper and `current()`.
   `KeyPrefix` (`cache:acme:3:`) for caches, with an optional epoch read from the tenant so a
   tenant's whole keyspace can be dropped by incrementing it; `ObjectPrefix` (`tenants/acme/`)

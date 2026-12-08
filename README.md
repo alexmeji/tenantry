@@ -189,6 +189,9 @@ Hand the ORM the pool from `TenantDb::current()?.pool()`. Every connection it ta
 is bound to the current tenant, and an entity needs no tenant column or filter. See
 [`examples/seaorm.rs`](examples/seaorm.rs), which runs unchanged on all three strategies.
 
+For Diesel, [`tenantry-diesel`](crates/tenantry-diesel) gives a pool whose `transaction` runs as
+the current tenant (schema per tenant or row-level, on PostgreSQL).
+
 ## Fleets and jobs
 
 ```rust
@@ -231,6 +234,7 @@ See [`examples/isolation_tests.rs`](examples/isolation_tests.rs).
 | [`tenantry-sqlx`](crates/tenantry-sqlx) | The three strategies on sqlx, for PostgreSQL, MySQL and SQLite: pools, `TenantDb`, provisioning, migrations, a tenant store. |
 | [`tenantry-tower`](crates/tenantry-tower) | `TenancyLayer`: resolves the tenant per request, for Axum, Tonic and any Tower service. |
 | [`tenantry-axum`](crates/tenantry-axum) | The `CurrentTenant<T>` and `Db` extractors. |
+| [`tenantry-diesel`](crates/tenantry-diesel) | Diesel (diesel-async) on PostgreSQL: schema-per-tenant and row-level pools whose tenant setting is local to each transaction. |
 | [`tenantry-actix`](crates/tenantry-actix) | `TenancyMiddleware` and the `CurrentTenant<T>` and `Db` extractors for Actix Web. Same rules as the Tower layer. |
 | [`tenantry-test`](crates/tenantry-test) | The isolation test harness. |
 

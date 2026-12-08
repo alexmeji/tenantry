@@ -1,0 +1,29 @@
+[package]
+name = "tenantry-diesel"
+description = "Diesel (diesel-async) support for tenantry: schema-per-tenant and row-level isolation on PostgreSQL"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+diesel = { version = "2.4", default-features = false, features = ["postgres_backend"] }
+diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
+tenantry = { path = "../tenantry", version = "0.1.0", default-features = false }
+tenantry-postgres.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
