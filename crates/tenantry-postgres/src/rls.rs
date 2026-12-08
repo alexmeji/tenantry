@@ -85,21 +85,42 @@ fn is_plain_identifier(s: &str) -> bool {
         && s.len() <= 63
 }
 
-/// Lists tables (as `schema.table`) that have a column named `$1` but are not fully protected:
-/// Row-Level Security not enabled, not forced, or no policy. Tables listed in `$2` (a `text[]` of
-/// `schema.table` names) are skipped: tables that have the column on purpose but are not tenant
-/// data, such as a central store's `tenant_domains`.
+/// Lists relations (as `schema.name`) that have a column named `$1` and can expose more than the
+/// current tenant's rows:
 ///
-/// Run it in a test or at startup. No rows means every table with a tenant column is isolated.
+/// - tables without Row-Level Security enabled and forced, or without the `tenantry_isolation`
+///   policy, or with another *permissive* policy (permissive policies combine with `OR`, so a
+///   `USING (true)` beside ours opens the table);
+/// - materialized views and foreign tables, which Row-Level Security can't protect;
+/// - views without `security_invoker` owned by a role that bypasses Row-Level Security (a
+///   superuser or `BYPASSRLS`): they read the table as their owner, so every tenant's rows.
+///
+/// Relations listed in `$2` (a `text[]` of `schema.name`) are skipped: ones that have the column
+/// on purpose but are not tenant data, such as a central store's `tenant_domains`.
+///
+/// Run it in a test or at startup. No rows means every relation with a tenant column is isolated.
 pub const AUDIT_SQL: &str = "\
 SELECT format('%I.%I', n.nspname, c.relname)
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE a.attname = $1 AND NOT a.attisdropped AND c.relkind IN ('r', 'p')
+WHERE a.attname = $1 AND NOT a.attisdropped
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND (NOT c.relrowsecurity OR NOT c.relforcerowsecurity
-       OR NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid))
+  AND (
+    (c.relkind IN ('r', 'p') AND (
+        NOT c.relrowsecurity OR NOT c.relforcerowsecurity
+        OR NOT EXISTS (SELECT 1 FROM pg_policy p
+                       WHERE p.polrelid = c.oid AND p.polname = 'tenantry_isolation')
+        OR EXISTS (SELECT 1 FROM pg_policy p
+                   WHERE p.polrelid = c.oid AND p.polname <> 'tenantry_isolation'
+                     AND p.polpermissive)))
+    OR c.relkind IN ('m', 'f')
+    OR (c.relkind = 'v'
+        AND NOT EXISTS (SELECT 1 FROM unnest(c.reloptions) o
+                        WHERE lower(o) IN ('security_invoker=true', 'security_invoker=on',
+                                           'security_invoker=1', 'security_invoker=yes'))
+        AND EXISTS (SELECT 1 FROM pg_roles r
+                    WHERE r.oid = c.relowner AND (r.rolsuper OR r.rolbypassrls))))
   AND format('%I.%I', n.nspname, c.relname) <> ALL ($2::text[])
 ORDER BY 1";
 

@@ -446,3 +446,30 @@ async fn numeric_tenant_columns_only_match_the_canonical_id() {
     row_level.pool().close().await;
     teardown(&admin, &database).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_finds_views_and_extra_policies_that_expose_every_tenant() {
+    let Some((admin, database, owner, _app)) = setup().await else {
+        return;
+    };
+    let pool = common::admin_pool(&owner).await;
+    // Owned by the superuser, like the tables.
+    sqlx::raw_sql(
+        "CREATE VIEW room_names AS SELECT tenant_id, name FROM rooms;
+         CREATE VIEW room_names_safe WITH (security_invoker = true) AS SELECT tenant_id, name FROM rooms;
+         CREATE MATERIALIZED VIEW room_counts AS SELECT tenant_id, count(*) FROM rooms GROUP BY 1;
+         CREATE POLICY everyone ON invoices USING (true);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rls::audit(&pool, "tenant_id", &["public.settings"])
+            .await
+            .unwrap(),
+        ["public.invoices", "public.room_counts", "public.room_names"]
+    );
+
+    pool.close().await;
+    teardown(&admin, &database).await;
+}
