@@ -7,7 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-First release, 0.1.0, prepared but not yet published.
+### Security
+
+- `PgTenantStore` in 0.1.0 could reuse a retired tenant id. It checked whether an id was retired
+  before inserting it, so a delete of the same id that committed while the insert waited on the
+  row lock let the insert through, and the new tenant could inherit the old one's rows in a
+  shared database. Every store now inserts first and checks retirement in the same transaction.
+
+### Added
+
+- `MySqlTenantStore` and `SqliteTenantStore`, with the same tables, domains, pagination and
+  retired ids as `PgTenantStore` (`MYSQL_SETUP_SQL`, `SQLITE_SETUP_SQL`).
+- `tenantry_sqlx::invalidation`: triggers on the store's tables and a `LISTEN` task that keep every
+  process's `CachedStore` up to date, whether a tenant changed through the store or plain SQL.
+- Metrics through the `metrics` facade (feature `metrics` on `tenantry-sqlx`, `tenantry-tower` and
+  `tenantry-actix`): pool builds, build time, evictions, live pools, free budget, `Exhausted`,
+  `TenantBusy`, shared connections closed on release, and requests by outcome. No tenant labels.
+- `tenantry::resolve::gate`: `Gate`, `Decision` and `Rejection`, the request rules every web
+  integration shares.
+- `tenantry-actix`: `TenancyMiddleware`, `CurrentTenant<T>` and `Db` for Actix Web.
+
+### Changed
+
+- The `store` feature of `tenantry-sqlx` no longer implies PostgreSQL; each store needs its
+  engine's feature.
+- `tenantry_tower::Mode` and `ConfigError` are now re-exports of `tenantry::resolve::gate::Mode`
+  and `ConfigError`.
+- Deleting a tenant through a store removes its domains explicitly, since SQLite enforces foreign
+  keys only when the connection enables them.
+
+## [0.1.0] - 2026-12-07
+
+First release.
 
 ### Added
 
@@ -159,3 +190,6 @@ Fixes from an independent security and performance review:
 - `TenantDb::begin` on shared pools skips setting the tenant twice, and shared pools skip the
   ping before handing out a connection.
 - RLS policies compute the current tenant once per query instead of once per row.
+
+[Unreleased]: https://github.com/alexmeji/tenantry/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/alexmeji/tenantry/releases/tag/v0.1.0
