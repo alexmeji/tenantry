@@ -350,7 +350,15 @@ impl<DB: Backend> TenantDb<DB> {
                 ..
             } => {
                 let mut tx = shared.pool.begin().await?;
-                DB::apply(&mut tx, *mode, Some(setting), true).await?;
+                // In this tenant's own scope the pool's hook already put the connection in the
+                // tenant for the session; setting it again for the transaction would be a
+                // second round trip for nothing. Behind a transaction pooler (where hooks never
+                // set a tenant) and outside the scope, set it here.
+                if shared.transactions_only
+                    || ambient_setting::<DB>(shared.id).as_ref() != Some(setting)
+                {
+                    DB::apply(&mut tx, *mode, Some(setting), true).await?;
+                }
                 Ok(TenantTransaction { tx, _lease: None })
             }
         }

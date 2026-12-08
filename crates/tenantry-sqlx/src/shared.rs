@@ -243,6 +243,10 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
             .min_connections(0)
             .acquire_timeout(self.acquire_timeout)
             .idle_timeout(self.idle_timeout)
+            // No ping before handing out an idle connection: inside a tenant scope the hook's
+            // own statement checks the connection, and a dead one is replaced. Outside a scope a
+            // dead connection surfaces as an error on first use.
+            .test_before_acquire(false)
             .after_connect(move |conn, _| {
                 // Read synchronously, in the task acquiring the connection.
                 let setting = ambient
