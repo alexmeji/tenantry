@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest an addition or a change.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you're trying to do, and why the library makes it hard today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you'd like
+      description: The API or behaviour you have in mind, if any.
+  - type: textarea
+    id: isolation
+    attributes:
+      label: Effect on isolation
+      description: |
+        Does this change how tenants are kept apart? Features that rely on application code
+        remembering a filter aren't accepted as isolation.
