@@ -114,6 +114,32 @@ Small adjustments made while implementing, recorded so this document stays accur
   - `HttpIsolationAudit` (walking routes with another tenant's credentials) is deferred.
   - The README carries the quickstart; `examples/quickstart.rs` holds the same code, and CI
     compiles it.
+- **After M5: MySQL and SQLite.**
+  - `tenantry-sqlx` is generic over a sealed `Backend` trait (implemented for sqlx's `Postgres`,
+    `MySql` and `Sqlite`). The pool cache, budget, `TenantDb`, shared pools, provisioning and fleet
+    migrations are written once; the trait holds what differs: DDL, putting a connection in a
+    tenant, and reading which database a connection is on. Its methods are hidden and may change
+    in minor releases; it is sealed so they can.
+  - Per-engine names are type aliases (`tenantry_sqlx::mysql::TenantDb` is
+    `generic::TenantDb<MySql>`), as in sqlx (`PgPool` is `Pool<Postgres>`). Aliases, not default
+    type parameters: a default doesn't take part in inference, so `TenantDb::current()` would not
+    compile on a generic type. The crate root keeps the PostgreSQL aliases, so existing code is
+    unchanged.
+  - Tenant naming moved to the core (`tenantry::database`), since it no longer belongs to one
+    engine.
+  - MySQL schema per tenant selects a database with `USE`. MySQL can't scope `USE` to a
+    transaction, so it is session-level and `after_release` resets it, to an empty
+    `tenantry_no_tenant` database that `build()` creates and checks has no tables.
+  - **MySQL prepared statements are bound to the database they were prepared in**, and sqlx
+    caches them per connection. A cached `SELECT … FROM rooms` kept reading the previous tenant's
+    table after `USE`. The shared pool now clears the statement cache on every switch. A test
+    catches the leak, and so does the isolation harness on its own. PostgreSQL re-plans when the
+    `search_path` changes, so it isn't affected.
+  - SQLite has database per tenant only: files are opened with `create_if_missing(false)`, so an
+    unprovisioned tenant fails to connect; creation uses `create_new`, so two concurrent creates
+    can't both succeed. `verify()` returns `Unsupported`, as there is no server limit.
+  - No row-level mode outside PostgreSQL: neither MySQL nor SQLite has row-level security, and a
+    query filter isn't isolation the database enforces.
 
 ---
 

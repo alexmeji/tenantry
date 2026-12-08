@@ -82,8 +82,25 @@ First release, 0.1.0, prepared but not yet published.
   checks application code with `assert_isolated`, `assert_fails_without_tenant` and
   `assert_no_crosstalk` (including tasks that keep a shared pool beyond their tenant scope).
 - `tenantry-sqlx`: `Isolation::name` and `MigratorRef::get` are public.
+- `tenantry-sqlx`: MySQL (feature `mysql`) and SQLite (feature `sqlite`), next to PostgreSQL
+  (feature `postgres`, on by default). The types are generic over a sealed `Backend` trait, with
+  per-engine aliases in `tenantry_sqlx::postgres`, `::mysql` and `::sqlite`; the root keeps the
+  PostgreSQL names.
+  - MySQL: database per tenant, and schema per tenant with `USE` on a shared pool. Connections
+    without a tenant use an empty `tenantry_no_tenant` database. The shared pool clears each
+    connection's prepared-statement cache when it switches database, because MySQL binds a
+    prepared statement to the database it was prepared in.
+  - SQLite: a database file per tenant. Files are never created on connect, creation is atomic,
+    and dropping removes the WAL files.
+  - No row-level mode on MySQL or SQLite: neither can enforce it in the database.
+- Core: tenant database naming (`tenantry::database`: `TenantWithDatabase`, `DatabaseLocation`,
+  name validation) moved from `tenantry-postgres`, which re-exports it.
+- `tenantry-axum`: `Db<DB = Postgres>` extracts the `TenantDb` of any engine.
+- `tenantry-test`: the harness runs on every engine (features `postgres`, `mysql`, `sqlite`).
+- Example `engines`: one axum app on MySQL (database and schema per tenant) and SQLite.
 - Core: optional `serde` feature for `TenantId`; deserializing validates.
-- `docker-compose.yml` with PostgreSQL 17 for the integration tests, which CI now runs.
+- `docker-compose.yml` with PostgreSQL 17 and MySQL 8.4 for the integration tests, which CI
+  runs.
 - Examples: `core_only`, `tower_hello`, `axum_sqlx` (one app on all three isolation strategies),
   `seaorm` (SeaORM on all three, with no ORM-specific integration), `fleet` (migrating and running code
   for every tenant), `jobs` (a queue with tenant envelopes), `isolation_tests` (the harness on

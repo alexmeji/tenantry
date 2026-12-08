@@ -1,9 +1,9 @@
 # tenantry
 
-Multi-tenancy for Rust services: framework-agnostic and secure by default. On PostgreSQL, each
-tenant gets its own database, its own schema, or its own rows in shared tables (enforced by
-Row-Level Security). The isolation holds for any code that uses the connection: plain sqlx,
-SeaORM or raw SQL.
+Multi-tenancy for Rust services: framework-agnostic and secure by default. Each tenant gets its
+own database, its own schema, or its own rows in shared tables (enforced by PostgreSQL Row-Level
+Security), on PostgreSQL, MySQL or SQLite. The isolation holds for any code that uses the
+connection: plain sqlx, SeaORM or raw SQL.
 
 - **Fail-closed.** No resolved tenant means the operation fails. There is no "default" database
   to fall back to.
@@ -141,6 +141,22 @@ Row-level mode refuses to start with a role that bypasses RLS, and `rls::audit` 
 tables without a policy. Behind PgBouncer in transaction mode, use `transaction_pooler()`: only
 transactions are allowed, with a setting local to each one.
 
+### Engines
+
+PostgreSQL is the default. MySQL and SQLite are behind the `mysql` and `sqlite` features of
+`tenantry-sqlx`, with the same names in `tenantry_sqlx::mysql` and `tenantry_sqlx::sqlite`.
+
+| | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| Database per tenant | yes | yes | yes: a file per tenant |
+| Schema per tenant | yes (`search_path`) | yes (`USE`, a database per tenant on one shared pool) | — |
+| Row-level | yes (Row-Level Security) | — | — |
+
+Row-level isolation is PostgreSQL only: MySQL and SQLite can't enforce it in the database, and a
+filter that every query has to remember isn't isolation. On MySQL, connections that serve no
+tenant sit on an empty `tenantry_no_tenant` database, so an unqualified table name fails.
+[`examples/engines.rs`](examples/engines.rs) runs one axum app on MySQL and SQLite.
+
 ## Using an ORM
 
 Hand the ORM the pool from `TenantDb::current()?.pool()`. Every connection it takes from that pool
@@ -186,7 +202,7 @@ See [`examples/isolation_tests.rs`](examples/isolation_tests.rs).
 |---|---|
 | [`tenantry`](crates/tenantry) | The core: tenants, resolvers, the task-scoped context, lifecycle events, fleet runs, job envelopes. No database or framework dependency. |
 | [`tenantry-postgres`](crates/tenantry-postgres) | Driver-free PostgreSQL rules: names, isolation SQL, RLS policies and audit. |
-| [`tenantry-sqlx`](crates/tenantry-sqlx) | The three strategies on sqlx: pools, `TenantDb`, provisioning, migrations, a tenant store. |
+| [`tenantry-sqlx`](crates/tenantry-sqlx) | The three strategies on sqlx, for PostgreSQL, MySQL and SQLite: pools, `TenantDb`, provisioning, migrations, a tenant store. |
 | [`tenantry-tower`](crates/tenantry-tower) | `TenancyLayer`: resolves the tenant per request, for Axum, Tonic and any Tower service. |
 | [`tenantry-axum`](crates/tenantry-axum) | The `CurrentTenant<T>` and `Db` extractors. |
 | [`tenantry-test`](crates/tenantry-test) | The isolation test harness. |
