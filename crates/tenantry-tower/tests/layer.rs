@@ -463,3 +463,42 @@ async fn concurrent_requests_do_not_cross_talk() {
     }
     assert_eq!(set.join_all().await.len(), 200);
 }
+
+#[cfg(feature = "metrics")]
+#[test]
+fn requests_are_counted_by_outcome() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let app = app(domain_or_subdomain());
+            send(app.clone(), get_req("acme.example.test", "/whoami")).await;
+            send(app.clone(), get_req("globex.example.test", "/whoami")).await;
+            send(app.clone(), get_req("nobody.example.test", "/whoami")).await;
+        });
+    });
+    let mut counts: Vec<(String, u64)> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "tenantry_requests_total")
+        .map(|(key, _, _, value)| {
+            let outcome = key.key().labels().next().unwrap().value().to_owned();
+            let DebugValue::Counter(n) = value else {
+                panic!("not a counter")
+            };
+            (outcome, n)
+        })
+        .collect();
+    counts.sort();
+    assert_eq!(
+        counts,
+        [("not_found".to_owned(), 1), ("tenant".to_owned(), 2)]
+    );
+}

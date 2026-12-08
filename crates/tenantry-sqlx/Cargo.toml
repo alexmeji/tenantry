@@ -21,8 +21,11 @@ sqlite = ["sqlx/sqlite", "tokio/fs"]
 ## Tenant stores in a central database: `PgTenantStore`, `MySqlTenantStore`, `SqliteTenantStore`
 ## (each with its engine's feature).
 store = ["dep:serde", "sqlx/json", "tenantry/serde"]
+## Metrics through the `metrics` facade (see the `metrics` module).
+metrics = ["dep:metrics"]
 
 [dependencies]
+metrics = { version = "0.25", optional = true }
 futures-core.workspace = true
 futures-util.workspace = true
 serde = { workspace = true, optional = true }
@@ -38,6 +41,7 @@ serde = { workspace = true, features = ["derive"] }
 tenantry = { workspace = true, features = ["serde"] }
 futures-util.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 # TLS lets tests log in as a new MySQL 8.4 user (caching_sha2_password) without RSA.
 sqlx = { workspace = true, features = ["tls-rustls-ring"] }
 
@@ -55,6 +59,10 @@ required-features = ["postgres"]
 [[test]]
 name = "row_level"
 required-features = ["postgres"]
+
+[[test]]
+name = "metrics"
+required-features = ["metrics", "sqlite"]
 
 [[test]]
 name = "store"

@@ -35,6 +35,7 @@ mod backend;
 mod db;
 mod error;
 mod fleet;
+pub mod metrics;
 mod pools;
 mod provision;
 #[cfg(feature = "postgres")]

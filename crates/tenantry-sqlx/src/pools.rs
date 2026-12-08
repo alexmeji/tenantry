@@ -258,6 +258,7 @@ impl<DB: Backend> TenantPools<DB> {
             Ok(built) => built?,
             Err(_elapsed) => {
                 tracing::warn!(database, "tenant pool not ready within the acquire timeout");
+                crate::metrics::count(crate::metrics::BUDGET_EXHAUSTED);
                 return Err(Error::Exhausted);
             }
         };
@@ -448,7 +449,9 @@ impl<DB: Backend> Inner<DB> {
         self.server_checked
             .get_or_try_init(|| DB::check_server(&self.server))
             .await?;
+        let started = std::time::Instant::now();
         let reservation = self.reserve(deadline).await?;
+        self.publish_budget();
         let _build_permit = tokio::time::timeout_at(deadline, self.builds.acquire())
             .await
             .map_err(|_| Error::Exhausted)?
@@ -489,11 +492,23 @@ impl<DB: Backend> Inner<DB> {
             .connect_with(DB::tenant_options(&self.server, database))
             .await?;
         self.pool_builds.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::count(crate::metrics::POOL_BUILDS);
+        crate::metrics::seconds(crate::metrics::POOL_BUILD_SECONDS, started);
+        crate::metrics::gauge_add(crate::metrics::POOLS_LIVE, 1.0);
         tracing::debug!(database, "tenant pool built");
         Ok(Built {
             pool,
             _reservation: reservation,
         })
+    }
+
+    /// Publishes the unreserved budget.
+    fn publish_budget(&self) {
+        #[allow(clippy::cast_precision_loss)]
+        crate::metrics::gauge_set(
+            crate::metrics::BUDGET_AVAILABLE,
+            self.budget.available_permits() as f64,
+        );
     }
 
     /// Reserves one pool's worth of the budget, evicting idle pools if needed.
@@ -528,6 +543,7 @@ impl<DB: Backend> Inner<DB> {
                         budget = self.config.global_max,
                         "connection budget exhausted"
                     );
+                    crate::metrics::count(crate::metrics::BUDGET_EXHAUSTED);
                     return Err(Error::Exhausted);
                 }
             }
@@ -565,7 +581,9 @@ impl<DB: Backend> Inner<DB> {
         };
         let built = slot.built.into_inner()?;
         self.evictions.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::count(crate::metrics::POOL_EVICTIONS);
         let database = slot.database;
+        let budget = Arc::clone(&self.budget);
         Some(tokio::spawn(async move {
             // Bind the whole `Built`: the block would otherwise capture only `built.pool`, and
             // the reservation would be returned before the pool is closed.
@@ -574,6 +592,12 @@ impl<DB: Backend> Inner<DB> {
             tracing::debug!(database, "tenant pool closed");
             // `built` drops here, returning its reservation to the budget.
             drop(built);
+            crate::metrics::gauge_add(crate::metrics::POOLS_LIVE, -1.0);
+            #[allow(clippy::cast_precision_loss)]
+            crate::metrics::gauge_set(
+                crate::metrics::BUDGET_AVAILABLE,
+                budget.available_permits() as f64,
+            );
         }))
     }
 

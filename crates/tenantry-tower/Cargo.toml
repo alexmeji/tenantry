@@ -10,7 +10,12 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+## Counts requests by outcome through the `metrics` facade (`tenantry_requests_total`).
+metrics = ["dep:metrics"]
+
 [dependencies]
+metrics = { version = "0.25", optional = true }
 bytes.workspace = true
 http.workspace = true
 http-body.workspace = true
@@ -23,6 +28,8 @@ tower-service.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+metrics = "0.25"
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 futures-util.workspace = true
 axum = { version = "0.8.4", default-features = false, features = ["tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

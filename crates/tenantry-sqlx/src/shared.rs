@@ -87,10 +87,11 @@ impl TenantLimits {
             limits: Arc::clone(self),
             tenant: tenant.clone(),
         };
-        let permit = tokio::time::timeout(self.timeout, semaphore.acquire_owned())
-            .await
-            .map_err(|_| Error::TenantBusy)?
-            .map_err(|_| Error::TenantBusy)?;
+        let Ok(Ok(permit)) = tokio::time::timeout(self.timeout, semaphore.acquire_owned()).await
+        else {
+            crate::metrics::count(crate::metrics::TENANT_BUSY);
+            return Err(Error::TenantBusy);
+        };
         slot.permit = Some(permit);
         Ok(slot)
     }
@@ -375,6 +376,11 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
                     match DB::release(conn, mode, check_user_variables).await {
                         Ok(true) => Ok(true),
                         Ok(false) => {
+                            crate::metrics::count_with(
+                                crate::metrics::SHARED_CONNECTIONS_CLOSED,
+                                "reason",
+                                "session_state",
+                            );
                             tracing::warn!(
                                 "a tenant connection came back with session state that can't be \
                                  cleared (an open transaction or user variables); closing it"
@@ -382,6 +388,11 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
                             Ok(false)
                         }
                         Err(err) => {
+                            crate::metrics::count_with(
+                                crate::metrics::SHARED_CONNECTIONS_CLOSED,
+                                "reason",
+                                "error",
+                            );
                             tracing::warn!(
                                 error = &err as &dyn std::error::Error,
                                 "could not reset a tenant connection; closing it"

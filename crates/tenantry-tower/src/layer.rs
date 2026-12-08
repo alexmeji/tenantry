@@ -300,9 +300,11 @@ where
                 return match self.mode {
                     Mode::Required => {
                         tracing::debug!("no tenant identified for a tenant-only route");
+                        outcome("not_found");
                         Ok(not_found())
                     }
                     Mode::Optional => {
+                        outcome("no_tenant");
                         let res = inner.call(Request::from_parts(parts, body)).await?;
                         Ok(res.map(TenantBody::unscoped))
                     }
@@ -321,6 +323,7 @@ where
                 error = &*err as &dyn std::error::Error,
                 "tenant access denied"
             );
+            outcome("forbidden");
             return Ok(not_found());
         }
 
@@ -342,8 +345,12 @@ where
             .await;
 
         match outcome {
-            Ok(Some(result)) => result,
+            Ok(Some(result)) => {
+                self::outcome("tenant");
+                result
+            }
             Ok(None) => {
+                self::outcome("error");
                 tracing::error!("tenant context missing inside Tenancy::run");
                 Ok(rejection(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -353,6 +360,17 @@ where
             Err(err) => Ok(init_rejection(&err)),
         }
     }
+}
+
+/// Counts a request by how the layer handled it (feature `metrics`): `tenant`, `no_tenant`,
+/// `not_found`, `forbidden`, `unauthorized`, `unavailable` or `error`. No tenant label: that would
+/// be unbounded cardinality.
+#[allow(clippy::missing_const_for_fn)]
+fn outcome(outcome: &'static str) {
+    #[cfg(feature = "metrics")]
+    metrics::counter!("tenantry_requests_total", "outcome" => outcome).increment(1);
+    #[cfg(not(feature = "metrics"))]
+    let _ = outcome;
 }
 
 pub(crate) fn rejection<B>(status: StatusCode, message: &'static str) -> Response<TenantBody<B>> {
@@ -372,6 +390,7 @@ pub(crate) fn not_found<B>() -> Response<TenantBody<B>> {
 fn resolve_rejection<B>(err: &ResolveError) -> Response<TenantBody<B>> {
     match err {
         ResolveError::Credential(_) => {
+            outcome("unauthorized");
             tracing::debug!(
                 error = err as &dyn std::error::Error,
                 "tenant credential rejected"
@@ -384,6 +403,7 @@ fn resolve_rejection<B>(err: &ResolveError) -> Response<TenantBody<B>> {
             res
         }
         ResolveError::Store(_) => {
+            outcome("error");
             tracing::error!(
                 error = err as &dyn std::error::Error,
                 "tenant resolution failed"
@@ -391,6 +411,7 @@ fn resolve_rejection<B>(err: &ResolveError) -> Response<TenantBody<B>> {
             rejection(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
         _ => {
+            outcome("not_found");
             tracing::debug!(error = err as &dyn std::error::Error, "tenant not resolved");
             not_found()
         }
@@ -403,6 +424,7 @@ fn init_rejection<B>(err: &TenancyError) -> Response<TenantBody<B>> {
             event: "initializing",
             ..
         } => {
+            outcome("unavailable");
             tracing::info!(
                 error = err as &dyn std::error::Error,
                 "tenant initialization vetoed"
@@ -410,6 +432,7 @@ fn init_rejection<B>(err: &TenancyError) -> Response<TenantBody<B>> {
             rejection(StatusCode::SERVICE_UNAVAILABLE, "service unavailable")
         }
         _ => {
+            outcome("error");
             tracing::error!(
                 error = err as &dyn std::error::Error,
                 "tenant initialization failed"
