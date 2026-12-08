@@ -11,6 +11,8 @@
 
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "jwt-jsonwebtoken")]
+pub mod jwt;
 
 use crate::bootstrap::BoxFuture;
 use crate::error::{BoxError, StoreError};
