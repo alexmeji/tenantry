@@ -36,6 +36,10 @@ name = "isolation_tests"
 path = "isolation_tests.rs"
 
 [[bin]]
+name = "engines"
+path = "engines.rs"
+
+[[bin]]
 name = "quickstart"
 path = "quickstart.rs"
 
@@ -45,13 +49,13 @@ futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 tenantry-axum.workspace = true
-tenantry-sqlx.workspace = true
+tenantry-sqlx = { workspace = true, features = ["mysql", "sqlite"] }
 tenantry-test.workspace = true
 serde_json = "1.0.140"
 tenantry-tower.workspace = true
 sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio", "macros"] }
 serde = { workspace = true, features = ["derive"] }
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "mysql", "sqlite", "migrate", "macros"] }
 tower = { workspace = true, features = ["util"] }
 tenantry = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }

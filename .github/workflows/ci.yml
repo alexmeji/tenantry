@@ -96,6 +96,9 @@ jobs:
           cargo run -p tenantry-examples --bin seaorm -- row-level
           cargo run -p tenantry-examples --bin fleet
           cargo run -p tenantry-examples --bin jobs
+          cargo run -p tenantry-examples --bin engines -- mysql-database
+          cargo run -p tenantry-examples --bin engines -- mysql-schema
+          cargo run -p tenantry-examples --bin engines -- sqlite
           cargo run -p tenantry-examples --bin isolation_tests
           cargo build -p tenantry-examples --bin quickstart
 
