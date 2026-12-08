@@ -2,7 +2,7 @@
 name = "tenantry-diesel"
 description = "Diesel (diesel-async) support for tenantry: schema-per-tenant and row-level isolation on PostgreSQL"
 readme = "../../README.md"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

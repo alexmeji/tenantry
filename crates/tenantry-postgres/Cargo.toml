@@ -2,7 +2,7 @@
 name = "tenantry-postgres"
 description = "Driver-independent PostgreSQL building blocks for tenantry: names, isolation SQL and Row-Level Security"
 readme = "../../README.md"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

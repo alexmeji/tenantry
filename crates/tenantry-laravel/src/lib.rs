@@ -76,7 +76,9 @@ mod provider;
 mod provision;
 
 pub use command::MigrateTenants;
-pub use connections::{CONNECTION_PREFIX, TenantConnections, TenantConnectionsBuilder};
+pub use connections::{
+    CONNECTION_PREFIX, ConnectionGuard, TenantConnections, TenantConnectionsBuilder,
+};
 pub use layer::{TenantConnectionLayer, TenantConnectionService};
 pub use provider::{Group, TenancyServiceProvider};
 pub use provision::{MigrationOutcome, TenantFleet, TenantProvisioner};
@@ -132,6 +134,9 @@ pub enum Error {
     /// The strategy doesn't support this operation.
     #[error("not supported by this strategy: {0}")]
     Unsupported(&'static str),
+    /// The tenant's database, schema or file doesn't exist, so it can't be migrated.
+    #[error("the storage of tenant `{0}` doesn't exist")]
+    StorageMissing(tenantry::TenantId),
     /// An error from Laravel.
     #[error("{0}")]
     Laravel(laravel::Error),

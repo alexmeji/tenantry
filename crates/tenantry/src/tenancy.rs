@@ -104,13 +104,16 @@ impl<S: TenantStore> Tenancy<S> {
         &self.inner.store
     }
 
-    /// Runs `fut` in a task of its own, in the current tenant scope, through the
-    /// [spawner](TenancyBuilder::spawner) if one is set. The returned future yields `fut`'s
-    /// output, or the task's `JoinError` if it panicked or was cancelled.
+    /// Runs `fut` in a task of its own, through the [spawner](TenancyBuilder::spawner) if one is
+    /// set. The returned future yields `fut`'s output, or why the task didn't finish.
+    ///
+    /// The task never inherits a tenant scope: it works on another tenant (a new one, or one of a
+    /// fleet), and must not see the caller's as `current()`. An explicit central scope carries
+    /// over.
     pub(crate) fn spawn_task<F>(
         &self,
         fut: F,
-    ) -> impl Future<Output = Result<F::Output, tokio::task::JoinError>> + Send + 'static
+    ) -> impl Future<Output = Result<F::Output, TaskError>> + Send + 'static
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -126,20 +129,25 @@ impl<S: TenantStore> Tenancy<S> {
             }
         };
         let unit: futures_util::future::BoxFuture<'static, ()> = match Scope::current() {
-            Some(scope) => Box::pin(scope.enter(unit)),
-            None => Box::pin(unit),
+            Some(Scope::Central) => Box::pin(Scope::Central.enter(unit)),
+            Some(Scope::Tenant(_)) | None => Box::pin(unit),
         };
         let handle = match &self.inner.spawner {
             Some(spawner) => spawner(unit),
             None => tokio::spawn(unit),
         };
         async move {
-            handle.await?;
-            let output = slot
-                .lock()
+            match handle.await {
+                Ok(()) => {}
+                Err(join) if join.is_panic() => return Err(TaskError::Panicked(join.into_panic())),
+                Err(_) => return Err(TaskError::Unfinished),
+            }
+            slot.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            Ok(output.expect("a task that finished stored its output"))
+                .take()
+                // A spawner whose handle completes without polling the task to the end (a
+                // shutdown `select!`, a timeout).
+                .ok_or(TaskError::Unfinished)
         }
     }
 
@@ -243,9 +251,21 @@ impl<S: TenantStore> Tenancy<S> {
         self.dispatch(&TenancyEvent::Initializing { tenant: &*tenant })
             .await?;
 
-        let mut builder = ContextBuilder::new(tenant);
+        // Reverts the bootstrappers that ran if this future is dropped or panics before it
+        // returns.
+        let mut guard = InitGuard {
+            tenancy: self.clone(),
+            state: Some(InitState::Building(ContextBuilder::new(tenant), 0)),
+        };
         for (i, bootstrapper) in self.inner.bootstrappers.iter().enumerate() {
-            if let Err(source) = bootstrapper.bootstrap(&mut builder).await {
+            let Some(InitState::Building(builder, done)) = guard.state.as_mut() else {
+                unreachable!("still building")
+            };
+            *done = i;
+            if let Err(source) = bootstrapper.bootstrap(builder).await {
+                let Some(InitState::Building(builder, _)) = guard.state.take() else {
+                    unreachable!("still building")
+                };
                 let id = builder.id().clone();
                 // Revert what already ran. Reverts see the resources inserted so far.
                 let partial = builder.build();
@@ -260,29 +280,60 @@ impl<S: TenantStore> Tenancy<S> {
             }
         }
 
+        let Some(InitState::Building(builder, _)) = guard.state.take() else {
+            unreachable!("still building")
+        };
         let ctx = builder.build();
+        guard.state = Some(InitState::Built(ctx.clone()));
         tracing::debug!(tenant = %ctx.id(), "tenancy initialized");
-        self.dispatch(&TenancyEvent::Initialized { ctx: &ctx })
-            .await?;
+        let initialized = self
+            .dispatch(&TenancyEvent::Initialized { ctx: &ctx })
+            .await;
+        if let Err(err) = initialized {
+            guard.state = None;
+            for bootstrapper in self.inner.bootstrappers.iter().rev() {
+                bootstrapper.revert(&ctx).await;
+            }
+            return Err(err);
+        }
+        guard.state = None;
         Ok(ctx)
     }
 
     /// Ends tenancy for `ctx`: fires `Ending`, reverts bootstrappers in reverse order, fires
     /// `Ended`.
+    ///
+    /// A panic in a listener or a revert doesn't stop the others: every step runs, then the first
+    /// panic is resumed.
     pub async fn end(&self, ctx: TenantContext, reason: EndReason) {
+        let mut panic = None;
         // Neither event is blocking, so dispatch can't fail here.
-        let _ = self
-            .dispatch(&TenancyEvent::Ending { ctx: &ctx, reason })
+        let ending = AssertUnwindSafe(self.dispatch(&TenancyEvent::Ending { ctx: &ctx, reason }))
+            .catch_unwind()
             .await;
+        if let Err(payload) = ending {
+            panic.get_or_insert(payload);
+        }
         for bootstrapper in self.inner.bootstrappers.iter().rev() {
-            bootstrapper.revert(&ctx).await;
+            if let Err(payload) = AssertUnwindSafe(bootstrapper.revert(&ctx))
+                .catch_unwind()
+                .await
+            {
+                panic.get_or_insert(payload);
+            }
         }
         let id = ctx.id().clone();
         drop(ctx);
-        let _ = self
-            .dispatch(&TenancyEvent::Ended { id: &id, reason })
+        let ended = AssertUnwindSafe(self.dispatch(&TenancyEvent::Ended { id: &id, reason }))
+            .catch_unwind()
             .await;
+        if let Err(payload) = ended {
+            panic.get_or_insert(payload);
+        }
         tracing::debug!(tenant = %id, ?reason, "tenancy ended");
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// Creates a tenant: fires `Creating`, inserts it into the store, fires `Created`.
@@ -303,8 +354,13 @@ impl<S: TenantStore> Tenancy<S> {
         self.dispatch(&TenancyEvent::Creating { tenant: &tenant })
             .await?;
         let this = self.clone();
-        let finish = self.spawn_task(async move {
+        let id = tenant.id().clone();
+        let inserted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finish = self.spawn_task({
+            let inserted = Arc::clone(&inserted);
+            async move {
             this.inner.store.insert(&tenant).await?;
+            inserted.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Err(err) = this
                 .dispatch(&TenancyEvent::Created { tenant: &tenant })
                 .await
@@ -320,15 +376,29 @@ impl<S: TenantStore> Tenancy<S> {
                 return Err(err);
             }
             Ok(())
+            }
         });
         match finish.await {
             Ok(result) => result,
-            Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
-            // Only when the runtime shuts down under the task.
-            Err(join) => Err(TenancyError::Listener {
-                event: "created",
-                source: Box::new(join),
-            }),
+            Err(TaskError::Panicked(panic)) => std::panic::resume_unwind(panic),
+            // The runtime shut down under the task, or the spawner dropped it. The `Created`
+            // listeners may not have run: remove the record, as a failed listener would.
+            Err(TaskError::Unfinished) => {
+                if inserted.load(std::sync::atomic::Ordering::SeqCst) {
+                    tracing::warn!(tenant = %id, "tenant creation didn't finish, rolling back");
+                    if let Err(rollback) = self.inner.store.delete(&id).await {
+                        tracing::error!(
+                            tenant = %id,
+                            error = &rollback as &dyn std::error::Error,
+                            "could not roll back the tenant record"
+                        );
+                    }
+                }
+                Err(TenancyError::Listener {
+                    event: "created",
+                    source: "the task running the creation ended before it finished".into(),
+                })
+            }
         }
     }
 
@@ -437,6 +507,58 @@ impl<S: TenantStore> Tenancy<S> {
                 self.end(ctx, EndReason::Panicked).await;
                 std::panic::resume_unwind(panic)
             }
+        }
+    }
+}
+
+/// Why a task started by [`Tenancy::spawn_task`] didn't yield an output.
+pub(crate) enum TaskError {
+    /// The task panicked; the payload, to resume.
+    Panicked(Box<dyn std::any::Any + Send + 'static>),
+    /// The task was cancelled or dropped before it finished.
+    Unfinished,
+}
+
+/// What [`Tenancy::initialize`] has set up so far.
+enum InitState {
+    /// Bootstrapping, with the number of bootstrappers that completed.
+    Building(ContextBuilder, usize),
+    /// Every bootstrapper ran; `Initialized` is being dispatched.
+    Built(TenantContext),
+}
+
+/// Reverts the bootstrappers that ran if [`Tenancy::initialize`] is dropped (cancelled) or
+/// unwinds (a panicking bootstrapper or listener) before it returns.
+///
+/// Rust has no async `Drop`, so the reverts run on a spawned task, best-effort like
+/// [`EndGuard`].
+struct InitGuard<S: TenantStore> {
+    tenancy: Tenancy<S>,
+    state: Option<InitState>,
+}
+
+impl<S: TenantStore> Drop for InitGuard<S> {
+    fn drop(&mut self) {
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        let (ctx, done) = match state {
+            InitState::Building(builder, done) => (builder.build(), done),
+            InitState::Built(ctx) => {
+                let all = self.tenancy.inner.bootstrappers.len();
+                (ctx, all)
+            }
+        };
+        if done == 0 {
+            return;
+        }
+        let tenancy = self.tenancy.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                for bootstrapper in tenancy.inner.bootstrappers[..done].iter().rev() {
+                    bootstrapper.revert(&ctx).await;
+                }
+            });
         }
     }
 }

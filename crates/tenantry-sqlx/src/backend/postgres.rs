@@ -184,10 +184,18 @@ impl Backend for Postgres {
                 return Ok(false);
             }
             // Session state the tenant left behind: temporary tables (`pg_temp` comes first in
-            // every `search_path` and has no row-level security) and session advisory locks.
-            sqlx::raw_sql(sql::DISCARD_SESSION_STATE)
-                .execute(&mut *conn)
-                .await?;
+            // every `search_path` and has no row-level security), held cursors, session settings,
+            // advisory locks. `RESET ALL` undoes the no-tenant setting too, so set it again.
+            let no_tenant = match mode {
+                Mode::RowLevel => sql::RESET_ROW_LEVEL,
+                Mode::Schema => sql::RESET_SCHEMA,
+            };
+            sqlx::raw_sql(AssertSqlSafe(format!(
+                "{}; {no_tenant}",
+                sql::DISCARD_SESSION_STATE
+            )))
+            .execute(&mut *conn)
+            .await?;
             Ok(true)
         })
     }

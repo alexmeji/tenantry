@@ -22,6 +22,9 @@ use crate::{Error, TenantConnections};
 /// `Migrated`. If any step fails, it drops what it created and returns the error, so `create`
 /// removes the tenant record again: there are no half-created tenants.
 ///
+/// On `Initializing` it refuses a tenant scope started inside another tenant's connection scope,
+/// like [`TenantConnections::guard`].
+///
 /// On `Deleted` it closes the tenant's connection. With
 /// [`drop_storage_on_delete`](Self::drop_storage_on_delete) it also drops the storage on
 /// `Deleting`; if that fails, the deletion stops and the tenant record stays.
@@ -120,6 +123,10 @@ impl<S: TenantStore> TenantProvisioner<S> {
 impl<S: TenantStore> Listener for TenantProvisioner<S> {
     async fn handle(&self, event: &TenancyEvent<'_>) -> Result<(), BoxError> {
         match *event {
+            TenancyEvent::Initializing { .. } => {
+                crate::connections::may_initialize(event.tenant_id())?;
+                Ok(())
+            }
             TenancyEvent::Created { .. } => self.created(event.tenant_id()).await,
             TenancyEvent::Deleting { id } if self.drop_storage_on_delete => {
                 Ok(self.connections.drop_storage(id).await?)
@@ -224,10 +231,13 @@ impl TenantFleet {
         concurrency: usize,
         continue_on_error: bool,
     ) -> Result<Vec<(TenantId, MigrationOutcome)>, BoxError> {
-        let ids = if only.is_empty() {
-            (self.list)().await?
+        let all = (self.list)().await?;
+        // Only tenants that exist: migrating an id with no tenant (a typo, a half-deleted
+        // tenant) would at best fail, and must never create anything.
+        let (ids, unknown): (Vec<_>, Vec<_>) = if only.is_empty() {
+            (all, Vec::new())
         } else {
-            only
+            only.into_iter().partition(|id| all.contains(id))
         };
         let failed = std::sync::atomic::AtomicBool::new(false);
         let failed = &failed;
@@ -247,9 +257,16 @@ impl TenantFleet {
             Ok((id, outcome))
         })
         .await;
-        Ok(match outcomes {
+        let mut outcomes = match outcomes {
             Ok(outcomes) => outcomes,
             Err(never) => match never {},
-        })
+        };
+        outcomes.extend(unknown.into_iter().map(|id| {
+            (
+                id,
+                MigrationOutcome::Failed(Error::Tenancy(tenantry::TenancyError::NotFound)),
+            )
+        }));
+        Ok(outcomes)
     }
 }

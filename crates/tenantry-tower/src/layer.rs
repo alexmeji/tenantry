@@ -55,7 +55,9 @@ pub use tenantry::resolve::gate::{ConfigError, Mode};
 ///
 /// let store = InMemoryStore::<Hotel>::new();
 /// let tenancy = Tenancy::builder(store.clone()).build();
-/// let resolver = DomainResolver::new(store.clone()).or(SubdomainResolver::new(store, ["example.com"]));
+/// let resolver = DomainResolver::new(store.clone())
+///     .reserve(["example.com"])
+///     .or(SubdomainResolver::new(store, ["example.com"]));
 ///
 /// let layer = TenancyLayer::new(tenancy, resolver);
 /// // Router::new().route(...).layer(layer)

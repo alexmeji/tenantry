@@ -113,6 +113,7 @@ pub trait ResolverExt<Req: ?Sized>: TenantResolver<Req> + Sized {
     /// use tenantry::resolve::http::{DomainResolver, SubdomainResolver};
     ///
     /// let resolver = DomainResolver::new(store.clone())
+    ///     .reserve(["example.com"])
     ///     .or(SubdomainResolver::new(store, ["example.com"]));
     /// ```
     fn or<B>(self, other: B) -> Or<Self, B>
@@ -207,8 +208,18 @@ where
     }
 
     async fn resolve(&self, req: &Req) -> Result<Resolution<A::Tenant>, ResolveError> {
-        let Resolution::Found(primary) = self.primary.resolve(req).await? else {
-            return Ok(Resolution::Skip);
+        let primary = match self.primary.resolve(req).await {
+            Ok(Resolution::Found(primary)) => primary,
+            Ok(Resolution::Skip) => return Ok(Resolution::Skip),
+            Err(err @ ResolveError::Store(_)) => return Err(err),
+            // Check the credential anyway: a bad one must get the same answer whether or not
+            // the tenant exists, or the answer tells an anonymous caller which tenants exist.
+            Err(err) => {
+                return Err(match self.check.resolve(req).await {
+                    Err(credential @ ResolveError::Credential(_)) => credential,
+                    _ => err,
+                });
+            }
         };
         match self.check.resolve(req).await {
             Ok(Resolution::Found(check)) if check.tenant.id() == primary.tenant.id() => {

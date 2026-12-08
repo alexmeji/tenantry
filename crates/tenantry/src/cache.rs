@@ -43,6 +43,10 @@ const DEFAULT_MAX_ENTRIES: usize = 10_000;
 ///   [`invalidate`](Self::invalidate) when you learn of a change (from a message queue, for
 ///   example). With database or schema isolation, a tenant whose storage is gone fails at its
 ///   first query anyway.
+/// - **Domains** are added and removed on the inner store, which this cache doesn't see: call
+///   [`invalidate_domain`](Self::invalidate_domain) after changing one, or a removed or moved
+///   domain keeps resolving to its previous owner until the TTL. (`tenantry-sqlx`'s
+///   invalidation listener does it for you on PostgreSQL.)
 /// - Updating through this store forgets the tenant at once, and as a listener it forgets
 ///   tenants updated through [`Tenancy::update`](crate::Tenancy::update) on another handle.
 ///
@@ -116,6 +120,15 @@ where
         state.generation += 1;
         state.by_id.remove(id);
         state.by_domain.retain(|_, entry| entry.tenant.id() != id);
+    }
+
+    /// Forgets which tenant `domain` belongs to. Call it after adding, moving or removing a
+    /// domain on the inner store.
+    pub fn invalidate_domain(&self, domain: &str) {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let mut state = self.cache.lock();
+        state.generation += 1;
+        state.by_domain.remove(&domain);
     }
 
     /// Forgets every tenant.

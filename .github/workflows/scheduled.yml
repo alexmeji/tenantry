@@ -18,6 +18,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Laravel for Rust's futures are large; debug-build test threads need a bigger stack.
+  RUST_MIN_STACK: "67108864"
   TENANTRY_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:55432/postgres
   TENANTRY_TEST_MYSQL_URL: mysql://root:mysql@localhost:53306/mysql
   # Fail instead of skipping when a server is unreachable.

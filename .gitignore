@@ -8,3 +8,4 @@
 *.sqlite
 
 /guide/book
+/.claude/worktrees/

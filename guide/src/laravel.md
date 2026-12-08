@@ -126,6 +126,9 @@ TenancyServiceProvider::new(layer, connections)
 ```
 
 As with Laravel's `migrate`, it asks for `--force` in production (or when `APP_ENV` is unset).
+Ids that aren't in the tenant store are refused, and storage that doesn't exist is never
+migrated. A schema migrates with only itself on the `search_path`, even with
+`extra_search_path(["public"])`, so its migrations and tables can't land in `public`.
 On PostgreSQL and MySQL, each tenant migrates under a lock on the database server, so two
 instances that deploy at once never run the same tenant's migrations twice. Application code can
 do the same through the `TenantFleet` service.
@@ -135,13 +138,25 @@ migrate with the application's own migrations.
 
 ## Outside a request
 
-Jobs, commands and spawned tasks run tenant work with `Tenancy::run` and `TenantConnections::scope`:
+Jobs, commands and spawned tasks run tenant work with `TenantConnections::run`, which starts the
+tenant scope and makes the tenant's connection the default:
 
 ```rust,ignore
-tenancy
-    .run(tenant, connections.scope(async { send_invoices().await }))
-    .await??;
+connections.run(&tenancy, tenant, async { send_invoices().await }).await?;
 ```
+
+Use it to switch tenants inside a tenant request too. A bare `Tenancy::run(other, ..)` there would
+change the tenant but keep the outer tenant's default connection, so `other`'s code would read and
+write the wrong database. With a `TenantProvisioner`, or `.listener(connections.guard())` on the
+`Tenancy`, that is refused with an error.
+
+## Sessions
+
+Every tenant shares one session store and one `APP_KEY`. The tenancy middleware binds each
+session to the tenant it started under: a session cookie from `acme` replayed on `globex`'s host is
+emptied before the handler runs, so a user signed in at one tenant is a guest at another. Anything
+else your application keeps outside the tenant's database (cache entries, files) needs a
+per-tenant key of its own; see `tenantry::scoped`.
 
 With a `TenantProvisioner`, deleting a tenant also closes its connection; without one, call
 `connections.forget(&id)`.

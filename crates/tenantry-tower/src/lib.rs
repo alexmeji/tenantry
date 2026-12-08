@@ -23,7 +23,9 @@
 //!
 //! let store = InMemoryStore::<Hotel>::new();
 //! let tenancy = Tenancy::builder(store.clone()).build();
-//! let resolver = DomainResolver::new(store.clone()).or(SubdomainResolver::new(store, ["example.com"]));
+//! let resolver = DomainResolver::new(store.clone())
+//!     .reserve(["example.com"])
+//!     .or(SubdomainResolver::new(store, ["example.com"]));
 //!
 //! let app: Router = Router::new()
 //!     .merge(Router::new().route("/bookings", get(bookings)).layer(TenancyLayer::new(tenancy, resolver)))

@@ -154,6 +154,29 @@ Each crate gets its own `version`. Wrapping sqlx is not realistic: it is the poi
 - `add_domain` reports a taken domain as `AlreadyExists` with the wrong id.
 - `max_connections_per_tenant(0)` panics, where the pools' builder returns an error.
 
+## 4. From the second security review (journal 10)
+
+Fixed in the 0.2 patches; these remain, and the opt-ins should become impossible to miss:
+
+1. **Make the Laravel nested-run guard automatic.** Today `connections.guard()` (or a
+   `TenantProvisioner`) must be registered. In 0.3, have `TenancyServiceProvider` require it, or
+   give the core a `Send` "around" hook on `Tenancy::run` so the connection follows the tenant.
+2. **Make `DomainResolver::reserve` hard to skip**: take the reserved domains in `new`.
+3. **Remove `JwtVerifier::new`** (deprecated in 0.2.2) in favour of `try_new`.
+4. Laravel, low:
+   - `forget` and `drop_storage` return the budget before in-use connections close.
+   - Two `TenantConnections` in one application share `tenantry#admin` and the connection names;
+     add an instance id.
+   - The row-level role check runs only at provider boot, not in `build`.
+   - `postgres_database` and `mysql_database` don't verify the opened database, as sqlx does.
+   - A failed `create` retires the id (sqlx stores).
+5. Hardening:
+   - A two-key advisory lock with a fixed class id.
+   - The migration lock around `create_storage` and `drop_storage`.
+   - Cancellation during `Tenancy::end` skips the remaining reverts.
+   - A "tenant required" mode for Laravel routes without a tenant.
+   - Document that `TenantEnvelope` is only as trustworthy as the queue.
+
 ## Order of work
 
 1. Settle the versioning policy (section 1); it decides which crates must be frozen at all.

@@ -12,7 +12,8 @@
 //! Tenant queries run in [`TenantPool::transaction`], which reads the current tenant from the
 //! tenant scope and sets it with `set_config(..., true)`: local to the transaction, so it can't
 //! outlive it, whatever the closure does or however it ends. There is no other way to get a
-//! connection, so there is no session-level state to clean up.
+//! connection. Session-level state a callback creates anyway (a temporary table, a `SET`
+//! without `LOCAL`, a held cursor) is discarded before the connection is used again.
 //!
 //! ```no_run
 //! use diesel::prelude::*;
@@ -49,11 +50,13 @@ use deadpool::managed::{PoolError, TimeoutType};
 
 use diesel::QueryableByName;
 use diesel::sql_types::{Bool, Text};
+use diesel_async::SimpleAsyncConnection as _;
+use diesel_async::pooled_connection::RecyclingMethod;
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfig};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, TransactionManager};
 use tenantry::database::{DatabaseLocation, object_name, validate_prefix};
-use tenantry_postgres::sql::{RESET_ROW_LEVEL, RESET_SCHEMA, TenantSetting};
+use tenantry_postgres::sql::{DISCARD_SESSION_STATE, RESET_ROW_LEVEL, RESET_SCHEMA, TenantSetting};
 
 /// What went wrong.
 #[derive(Debug, thiserror::Error)]
@@ -279,6 +282,16 @@ impl TenantPoolBuilder {
             Strategy::RowLevel => RESET_ROW_LEVEL,
         };
         let mut config = ManagerConfig::default();
+        // A connection going back to the pool loses the session state a tenant could leave on
+        // it: temporary tables (searched first, with no row-level security), held cursors,
+        // session settings, advisory locks. Then it gets the no-tenant setting again.
+        config.recycling_method =
+            RecyclingMethod::CustomFunction(Box::new(move |conn: &mut AsyncPgConnection| {
+                Box::pin(async move {
+                    conn.batch_execute(&format!("{DISCARD_SESSION_STATE}; {reset}"))
+                        .await
+                })
+            }));
         config.custom_setup = Box::new(move |url| {
             let url = url.to_owned();
             Box::pin(async move {

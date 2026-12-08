@@ -89,7 +89,9 @@ fn domain_or_subdomain() -> TenancyLayer<
     let tenancy = Tenancy::builder(store.clone()).build();
     TenancyLayer::new(
         tenancy,
-        DomainResolver::new(store.clone()).or(SubdomainResolver::new(store, ["example.test"])),
+        DomainResolver::new(store.clone())
+            .reserve(["example.test"])
+            .or(SubdomainResolver::new(store, ["example.test"])),
     )
 }
 

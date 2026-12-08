@@ -26,6 +26,14 @@ pub(crate) const NO_TENANT_DATABASE: &str = "tenantry_no_tenant";
 const COUNT_USER_VARIABLES: &str = "SELECT COUNT(*) FROM performance_schema.user_variables_by_thread \
      WHERE thread_id = PS_CURRENT_THREAD_ID()";
 
+/// Whether the session settings a tenant can change are still the server's defaults.
+const SESSION_IS_CLEAN: &str = "@@session.autocommit = 1 \
+     AND @@session.foreign_key_checks = @@global.foreign_key_checks \
+     AND @@session.unique_checks = @@global.unique_checks \
+     AND @@session.transaction_read_only = @@global.transaction_read_only \
+     AND @@session.transaction_isolation = @@global.transaction_isolation \
+     AND @@session.sql_safe_updates = @@global.sql_safe_updates";
+
 /// Quotes a MySQL identifier. Names are validated first; doubling the backtick is MySQL's escape.
 fn quote(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
@@ -218,19 +226,22 @@ impl Backend for MySql {
             // bring the tenant back.
             conn.clear_cached_statements().await?;
             let reset = format!("ROLLBACK; USE {}", quote(NO_TENANT_DATABASE));
-            if !check_user_variables {
-                sqlx::raw_sql(AssertSqlSafe(reset))
-                    .execute(&mut *conn)
-                    .await?;
-                return Ok(true);
-            }
-            // In the same round trip, count the user variables this session set. MySQL can't
-            // unset them (one set to NULL still exists), so a connection with any is closed.
-            let row = sqlx::raw_sql(AssertSqlSafe(format!("{reset}; {COUNT_USER_VARIABLES}")))
-                .fetch_one(&mut *conn)
-                .await?;
-            let variables: i64 = sqlx::Row::try_get(&row, 0)?;
-            Ok(variables == 0)
+            // In the same round trip, check the session settings a tenant could change to affect
+            // the next one (with `autocommit = 0`, the next tenant's writes would be rolled back
+            // here), and count the user variables this session set: MySQL can't unset them (one
+            // set to NULL still exists). A connection with either is closed.
+            let variables = if check_user_variables {
+                COUNT_USER_VARIABLES
+            } else {
+                "SELECT 0"
+            };
+            let row = sqlx::raw_sql(AssertSqlSafe(format!(
+                "{reset}; SELECT ({SESSION_IS_CLEAN}) AND ({variables}) = 0"
+            )))
+            .fetch_one(&mut *conn)
+            .await?;
+            let clean: i64 = sqlx::Row::try_get(&row, 0)?;
+            Ok(clean == 1)
         })
     }
 
@@ -355,17 +366,26 @@ impl SharedPoolBuilder<MySql, SchemaMarker> {
         .bind(NO_TENANT_DATABASE)
         .fetch_one(&mut conn)
         .await?;
+        // Probe the check itself: with `performance_schema` off, or not instrumenting this user,
+        // the table is readable but empty, and the check would pass every connection. This
+        // connection is closed right after, so its variable goes with it.
         let can_check_variables = !self.check_user_variables
-            || sqlx::raw_sql(COUNT_USER_VARIABLES)
-                .fetch_one(&mut conn)
-                .await
-                .is_ok();
+            || match sqlx::raw_sql(AssertSqlSafe(format!(
+                "SET @tenantry_probe = 1; {COUNT_USER_VARIABLES}"
+            )))
+            .fetch_one(&mut conn)
+            .await
+            {
+                Ok(row) => sqlx::Row::try_get::<i64, _>(&row, 0).is_ok_and(|n| n >= 1),
+                Err(_) => false,
+            };
         conn.close().await?;
         if !can_check_variables {
             return Err(Error::Config(
-                "the pool's user can't read performance_schema.user_variables_by_thread, which \
-                 schema per tenant uses to close connections that set user variables: grant \
-                 SELECT on it, or call allow_user_variables()",
+                "the pool's user can't read performance_schema.user_variables_by_thread, or the \
+                 Performance Schema is off or doesn't instrument this user; schema per tenant \
+                 uses it to close connections that set user variables: grant SELECT on it and \
+                 enable it, or call allow_user_variables()",
             ));
         }
         if tables > 0 {

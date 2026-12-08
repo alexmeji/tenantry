@@ -4360,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "criterion",
  "futures-core",
@@ -4409,7 +4409,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-diesel"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "deadpool",
  "diesel",
@@ -4446,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-laravel"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "futures-util",
  "http 1.6.0",
@@ -4465,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-postgres"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "tenantry",
  "thiserror",
@@ -4473,7 +4473,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-sqlx"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-core",
  "futures-util",

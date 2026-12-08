@@ -138,10 +138,28 @@ async fn find<S: TenantStore>(
 /// [`TenantStore::find_by_domain`]. [`Trust::Routing`].
 ///
 /// Skips if the host isn't registered to any tenant, so it chains with [`SubdomainResolver`].
+///
+/// **Reserve your own domains.** If tenants can register custom domains, a tenant could register
+/// another tenant's subdomain (`globex.example.com`) or your central domain, and this resolver,
+/// tried first, would serve those hosts as the attacker. [`reserve`](Self::reserve) the domains
+/// you own: hosts equal to or under them are never looked up here.
+///
+/// ```
+/// # use tenantry::{InMemoryStore, Tenant, TenantId};
+/// # use tenantry::resolve::ResolverExt as _;
+/// # use tenantry::resolve::http::{DomainResolver, SubdomainResolver};
+/// # #[derive(Clone)] struct Hotel { id: TenantId }
+/// # impl Tenant for Hotel { fn id(&self) -> &TenantId { &self.id } }
+/// # let store = InMemoryStore::<Hotel>::new();
+/// let resolver = DomainResolver::new(store.clone())
+///     .reserve(["example.com"])
+///     .or(SubdomainResolver::new(store, ["example.com"]));
+/// ```
 #[derive(Debug, Clone)]
 pub struct DomainResolver<S> {
     store: S,
     source: HostSource,
+    reserved: Arc<[String]>,
 }
 
 impl<S: TenantStore> DomainResolver<S> {
@@ -150,6 +168,7 @@ impl<S: TenantStore> DomainResolver<S> {
         Self {
             store,
             source: HostSource::Direct,
+            reserved: Arc::from([]),
         }
     }
 
@@ -158,6 +177,34 @@ impl<S: TenantStore> DomainResolver<S> {
     pub fn host_source(mut self, source: HostSource) -> Self {
         self.source = source;
         self
+    }
+
+    /// Domains this resolver never looks up: each one and every host under it. Pass your central
+    /// domains (the ones given to [`SubdomainResolver`]), so that no tenant's custom domain can
+    /// take over another tenant's subdomain or your own pages. Adds to earlier calls.
+    #[must_use]
+    pub fn reserve<I, D>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = D>,
+        D: AsRef<str>,
+    {
+        let mut reserved = self.reserved.to_vec();
+        reserved.extend(
+            domains
+                .into_iter()
+                .map(|d| d.as_ref().trim_end_matches('.').to_ascii_lowercase()),
+        );
+        self.reserved = reserved.into();
+        self
+    }
+
+    fn is_reserved(&self, host: &str) -> bool {
+        self.reserved.iter().any(|domain| {
+            host == domain
+                || host
+                    .strip_suffix(domain.as_str())
+                    .is_some_and(|rest| rest.ends_with('.'))
+        })
     }
 }
 
@@ -172,6 +219,9 @@ impl<S: TenantStore> TenantResolver<Parts> for DomainResolver<S> {
         let Some(host) = self.source.host(parts)? else {
             return Ok(Resolution::Skip);
         };
+        if self.is_reserved(&host) {
+            return Ok(Resolution::Skip);
+        }
         Ok(match self.store.find_by_domain(&host).await? {
             Some(tenant) => Resolution::Found(Resolved {
                 tenant,

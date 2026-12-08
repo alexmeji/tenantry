@@ -41,3 +41,8 @@ that was used before, creating the tenant fails. Choose how to handle it:
   other data keyed by tenant id (caches, files, analytics).
 - **Keep ids opaque:** use generated ids, and keep the customer-facing name (the subdomain) as a
   domain, which can be reassigned freely.
+
+If tenants can add custom domains, give `DomainResolver` your own domains with
+`.reserve(["example.com"])`: otherwise a tenant could register another tenant's subdomain, or your
+central domain, and be served on it. With a `CachedStore`, call `invalidate_domain` after adding,
+moving or removing a domain.

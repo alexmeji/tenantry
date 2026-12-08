@@ -17,6 +17,29 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::Error;
 
+tokio::task_local! {
+    /// The tenant whose connection [`TenantConnections::scope`] made the default.
+    static CONNECTION_TENANT: TenantId;
+    /// The tenant [`TenantConnections::run`] is switching to.
+    static SWITCHING_TO: TenantId;
+}
+
+/// Whether a tenant scope for `id` may start here: refused inside another tenant's connection
+/// scope, unless [`TenantConnections::run`] is switching to `id`. Otherwise `id`'s code would run
+/// on the other tenant's default connection.
+pub(crate) fn may_initialize(id: &TenantId) -> Result<(), &'static str> {
+    let Ok(outer) = CONNECTION_TENANT.try_with(Clone::clone) else {
+        return Ok(());
+    };
+    if &outer == id || SWITCHING_TO.try_with(|to| to == id).unwrap_or(false) {
+        return Ok(());
+    }
+    Err(
+        "another tenant's connection is the default connection here: switch tenants with \
+         `TenantConnections::run`, not `Tenancy::run`",
+    )
+}
+
 /// The prefix of the connection names this crate registers: tenant `acme` gets
 /// `tenantry:acme`.
 pub const CONNECTION_PREFIX: &str = "tenantry:";
@@ -255,8 +278,11 @@ impl TenantConnections {
         prefix: &str,
     ) -> Result<TenantConnectionsBuilder, Error> {
         validate_prefix(prefix)?;
+        // Absolute, so that creating, opening and dropping a tenant's file all use the same path,
+        // whatever the working directory and Laravel's base path.
+        let directory = std::path::absolute(directory.into()).map_err(Error::Io)?;
         Ok(TenantConnectionsBuilder::new(Strategy::SqliteFile {
-            directory: directory.into(),
+            directory,
             prefix: prefix.to_owned(),
             create: false,
         }))
@@ -326,9 +352,51 @@ impl TenantConnections {
         let id = tenantry::current()?.id().clone();
         let manager = laravel::db::manager();
         let lease = self.lease(&manager, &id).await?;
-        let output = manager.using_connection(lease.name.clone(), future).await;
+        let output = CONNECTION_TENANT
+            .scope(id, manager.using_connection(lease.name.clone(), future))
+            .await;
         drop(lease);
         Ok(output)
+    }
+
+    /// Runs `future` as `tenant`, with its connection as the default connection: what
+    /// [`Tenancy::run`](tenantry::Tenancy::run) and [`scope`](Self::scope) do together.
+    ///
+    /// Use it to switch tenants inside a tenant request or job. A bare `Tenancy::run` there would
+    /// keep the outer tenant's default connection; with [`guard`](Self::guard) (or a
+    /// [`TenantProvisioner`](crate::TenantProvisioner)) registered, it is refused instead.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `Tenancy::run` (as [`Error::Tenancy`]) and of [`scope`](Self::scope).
+    pub async fn run<S, F>(
+        &self,
+        tenancy: &tenantry::Tenancy<S>,
+        tenant: S::Tenant,
+        future: F,
+    ) -> Result<F::Output, Error>
+    where
+        S: tenantry::TenantStore,
+        F: Future,
+    {
+        use tenantry::Tenant as _;
+        let id = tenant.id().clone();
+        SWITCHING_TO
+            .scope(id, tenancy.run(tenant, self.scope(future)))
+            .await?
+    }
+
+    /// A listener that refuses to start a tenant scope inside another tenant's connection scope:
+    /// a `Tenancy::run(b, ..)` in a request for tenant `a` would otherwise run `b`'s code on
+    /// `a`'s database. Use [`run`](Self::run) to switch tenants. Register it on the `Tenancy`
+    /// (a [`TenantProvisioner`](crate::TenantProvisioner) already does this check):
+    ///
+    /// ```ignore
+    /// let tenancy = Tenancy::builder(store).listener(connections.guard()).build();
+    /// ```
+    #[must_use]
+    pub const fn guard(&self) -> ConnectionGuard {
+        ConnectionGuard { _private: () }
     }
 
     /// Unregisters tenant `id`'s connection and closes its pools, for example after the tenant
@@ -498,9 +566,12 @@ impl TenantConnections {
             #[cfg(feature = "sqlite")]
             Strategy::SqliteFile { directory, .. } => {
                 // An empty file is an empty SQLite database. `create_new` refuses an existing one.
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                // Readable by the application's user only.
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                options
                     .open(directory.join(format!("{name}.sqlite")))
                     .map_err(Error::Io)?;
             }
@@ -583,26 +654,96 @@ impl TenantConnections {
         };
         let manager = laravel::db::manager();
         let lock = self.lock(&name).await?;
-        let lease = self.lease(&manager, id).await?;
         let mut ran = Vec::new();
-        let result = manager
-            .using_connection(lease.name.clone(), async {
-                let migrator = Migrator {
-                    connection: manager.connection(&lease.name)?,
-                    migrations,
-                };
-                migrator.migrate(|name| ran.push(name.to_owned())).await
-            })
+        // Release the lock on every path; a dropped `MigrationLock` releases it in the background.
+        let result = self
+            .migrate_locked(&manager, id, &name, migrations, &mut ran)
             .await;
-        drop(lease);
         if let Some(lock) = lock {
             lock.release().await?;
         }
-        result.map_err(Error::Laravel)?;
+        result?;
         if !ran.is_empty() {
             tracing::info!(tenant = %id, migrations = ran.len(), "migrated the tenant");
         }
         Ok(ran)
+    }
+
+    async fn migrate_locked(
+        &self,
+        manager: &DatabaseManager,
+        id: &TenantId,
+        name: &str,
+        migrations: &Migrations,
+        ran: &mut Vec<String>,
+    ) -> Result<(), Error> {
+        // Never migrate storage that isn't there: with `public` on a schema's search path,
+        // PostgreSQL would skip the missing schema and create the tables in `public`, where every
+        // later tenant would find and share them.
+        if !self.storage_exists(name).await? {
+            return Err(Error::StorageMissing(id.clone()));
+        }
+        // A schema migrates with only itself on the search path, so its `migrations` table and
+        // its tables can't be found in, or created in, another schema.
+        if let Some(config) = self.migration_connection(name) {
+            let connection = format!("{MIGRATION_PREFIX}{id}");
+            manager.add_connection(connection.clone(), config.max_connections(1));
+            let result = run_migrations(manager, &connection, migrations, ran).await;
+            close(manager, &connection);
+            return result;
+        }
+        let lease = self.lease(manager, id).await?;
+        run_migrations(manager, &lease.name, migrations, ran).await
+    }
+
+    /// The connection a tenant migrates on, when it isn't the tenant's own: for a schema, the
+    /// base options with only that schema on the search path.
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
+    fn migration_connection(&self, name: &str) -> Option<ConnectionConfig> {
+        match &self.inner.strategy {
+            #[cfg(feature = "postgres")]
+            Strategy::PgSchema { base, .. } => {
+                let setting = tenantry_postgres::sql::TenantSetting::search_path::<&str>(name, &[]);
+                Some(ConnectionConfig::postgres(
+                    base.clone().options([(setting.name(), setting.value())]),
+                ))
+            }
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// Whether storage `name` exists.
+    async fn storage_exists(&self, name: &str) -> Result<bool, Error> {
+        // `name` is `[a-z0-9_][a-z0-9_-]*`: nothing to escape inside quotes.
+        let sql: String = match &self.inner.strategy {
+            #[cfg(feature = "postgres")]
+            Strategy::PgDatabase { .. } => {
+                format!("SELECT 1 FROM pg_database WHERE datname = '{name}'")
+            }
+            #[cfg(feature = "postgres")]
+            Strategy::PgSchema { .. } => {
+                format!("SELECT 1 FROM pg_namespace WHERE nspname = '{name}'")
+            }
+            #[cfg(feature = "mysql")]
+            Strategy::MySqlDatabase { .. } => {
+                format!("SELECT 1 FROM information_schema.schemata WHERE schema_name = '{name}'")
+            }
+            #[cfg(feature = "sqlite")]
+            Strategy::SqliteFile { directory, .. } => {
+                return Ok(directory.join(format!("{name}.sqlite")).is_file());
+            }
+            #[cfg(feature = "postgres")]
+            Strategy::PgRowLevel { .. } => return Ok(true),
+        };
+        #[allow(unreachable_code)]
+        Ok(self
+            .admin()?
+            .query(AssertSqlSafe(sql))
+            .scalar::<i32>()
+            .await
+            .map_err(Error::Laravel)?
+            .is_some())
     }
 
     /// Runs `sql` on the admin connection: the base options, outside any transaction.
@@ -657,20 +798,28 @@ impl TenantConnections {
         allow(unused_variables)
     )]
     fn lock_sql(&self, name: &str) -> Option<(String, Option<String>)> {
-        // `name` is `[a-z0-9_][a-z0-9_-]*`: nothing to escape inside quotes.
+        // `name` is `[a-z0-9_][a-z0-9_-]*`: nothing to escape inside quotes. MySQL lock names
+        // are limited to 64 characters, so it gets a fixed-length digest of the name. A
+        // collision only makes two tenants migrate one after the other.
         match &self.inner.strategy {
             #[cfg(feature = "postgres")]
             Strategy::PgDatabase { .. }
             | Strategy::PgSchema { .. }
             | Strategy::PgRowLevel { .. } => Some((
-                format!("SELECT pg_advisory_xact_lock(hashtext('tenantry.migrate.{name}'))::text"),
+                format!(
+                    "SELECT 1::int8 FROM \
+                     (SELECT pg_advisory_xact_lock(hashtext('tenantry.migrate.{name}'))) AS locked"
+                ),
                 None,
             )),
             #[cfg(feature = "mysql")]
-            Strategy::MySqlDatabase { .. } => Some((
-                format!("SELECT GET_LOCK('tenantry.migrate.{name}', -1)"),
-                Some(format!("SELECT RELEASE_LOCK('tenantry.migrate.{name}')")),
-            )),
+            Strategy::MySqlDatabase { .. } => {
+                let lock = format!("tenantry.migrate.{:016x}", fnv1a(name));
+                Some((
+                    format!("SELECT GET_LOCK('{lock}', {LOCK_TIMEOUT_SECS})"),
+                    Some(format!("SELECT RELEASE_LOCK('{lock}')")),
+                ))
+            }
             #[cfg(feature = "sqlite")]
             Strategy::SqliteFile { .. } => None,
         }
@@ -683,11 +832,22 @@ impl TenantConnections {
         };
         // A transaction keeps the one physical connection that holds the lock until it ends.
         let mut tx = self.admin()?.begin().await.map_err(Error::Laravel)?;
-        tx.query(AssertSqlSafe(take))
-            .select()
+        let taken = tx
+            .query(AssertSqlSafe(take))
+            .scalar::<i64>()
             .await
             .map_err(Error::Laravel)?;
-        Ok(Some(MigrationLock { tx, release }))
+        let lock = MigrationLock {
+            tx: Some(tx),
+            release,
+        };
+        if taken != Some(1) {
+            lock.release().await?;
+            return Err(Error::Laravel(laravel::Error::msg(format!(
+                "another process held the migration lock of `{name}` for {LOCK_TIMEOUT_SECS} seconds"
+            ))));
+        }
+        Ok(Some(lock))
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, Slot>> {
@@ -701,23 +861,91 @@ impl TenantConnections {
 /// The most connections the admin connection opens: provisioning and migration locks only.
 const ADMIN_MAX_CONNECTIONS: u32 = 4;
 
-/// A held migration lock. Released by [`release`](Self::release), or by the database server if
-/// the connection is lost.
+/// How long a migration waits for another process's lock on the same tenant (MySQL).
+#[cfg(feature = "mysql")]
+const LOCK_TIMEOUT_SECS: u32 = 600;
+#[cfg(not(feature = "mysql"))]
+const LOCK_TIMEOUT_SECS: u32 = 0;
+
+/// The prefix of the short-lived connections tenants migrate on (schemas only).
+const MIGRATION_PREFIX: &str = "tenantry#migrate:";
+
+/// 64-bit FNV-1a: a stable digest for lock names.
+#[cfg(feature = "mysql")]
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+async fn run_migrations(
+    manager: &DatabaseManager,
+    connection: &str,
+    migrations: &Migrations,
+    ran: &mut Vec<String>,
+) -> Result<(), Error> {
+    manager
+        .using_connection(connection.to_owned(), async {
+            let migrator = Migrator {
+                connection: manager.connection(connection)?,
+                migrations,
+            };
+            migrator.migrate(|name| ran.push(name.to_owned())).await
+        })
+        .await
+        .map(drop)
+        .map_err(Error::Laravel)
+}
+
+/// A held migration lock. Released by [`release`](Self::release); if dropped instead (a
+/// cancelled migration), released on a background task. PostgreSQL's lock also ends with the
+/// transaction; MySQL's lasts as long as the session, so it must be released explicitly.
 struct MigrationLock {
-    tx: AnyTransaction<'static>,
+    tx: Option<AnyTransaction<'static>>,
     release: Option<String>,
 }
 
 impl MigrationLock {
     async fn release(mut self) -> Result<(), Error> {
+        let mut tx = self
+            .tx
+            .take()
+            .unwrap_or_else(|| unreachable!("released twice"));
         if let Some(release) = self.release.take() {
-            self.tx
-                .query(AssertSqlSafe(release))
+            tx.query(AssertSqlSafe(release))
                 .select()
                 .await
                 .map_err(Error::Laravel)?;
         }
-        self.tx.commit().await.map_err(Error::Laravel)
+        tx.commit().await.map_err(Error::Laravel)
+    }
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        let Some(mut tx) = self.tx.take() else { return };
+        let release = self.release.take();
+        laravel::task::spawn(async move {
+            if let Some(release) = release {
+                let _ = tx.query(AssertSqlSafe(release)).select().await;
+            }
+            let _ = tx.commit().await;
+        });
+    }
+}
+
+/// See [`TenantConnections::guard`].
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionGuard {
+    _private: (),
+}
+
+impl tenantry::Listener for ConnectionGuard {
+    async fn handle(&self, event: &tenantry::TenancyEvent<'_>) -> Result<(), tenantry::BoxError> {
+        if let tenantry::TenancyEvent::Initializing { .. } = event {
+            may_initialize(event.tenant_id())?;
+        }
+        Ok(())
     }
 }
 

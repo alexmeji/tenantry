@@ -174,6 +174,11 @@ Small adjustments made while implementing, recorded so this document stays accur
     a global budget; provisioning with Laravel migrations, migrated under a server-side lock.
   - `TenancyBuilder::spawner`: integrations choose how `Tenancy` starts its own tasks, so a
     framework's task-local context reaches `Created` listeners and fleet work.
+- **Second security review (journal 10).** Fixed: Laravel schemas migrating into `public`, a
+  nested `Tenancy::run` keeping the outer tenant's Laravel connection (now refused; switch with
+  `TenantConnections::run`), Laravel sessions shared across tenants, Diesel and sqlx session
+  state surviving release, tenant enumeration through `must_match`, custom domains shadowing
+  subdomains (`DomainResolver::reserve`), and lifecycle cleanup on panics and cancellation.
 
 ---
 
@@ -1130,6 +1135,7 @@ async fn main() -> anyhow::Result<()> {
         .build();
 
     let resolver = DomainResolver::new(store.clone())
+        .reserve(["example.com"])
         .or(SubdomainResolver::new(store, ["example.com"]));
 
     let tenant_routes = Router::new()

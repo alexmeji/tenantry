@@ -267,23 +267,35 @@ test that fails without it.
 - A resolver that lets the client pick the tenant (a header or a path) refuses to start without
   an `Authorizer`. Opting out takes an explicit `allow_untrusted_resolution()`.
 - An unknown tenant and a forbidden one get the same `404`, so tenants can't be enumerated.
-  Error details go to `tracing`, never into responses.
+  Error details go to `tracing`, never into responses. A `must_match` check that fails on a bad
+  credential answers the same `401` whether or not the tenant exists.
+- `DomainResolver::reserve` keeps a tenant's custom domain from taking over your own domains or
+  another tenant's subdomain.
 - Ambiguous hosts are rejected: duplicate `Host` headers, or a `Host` that disagrees with the
   request's authority. `X-Forwarded-Host` is read only when you trust a proxy explicitly.
 - `JwtVerifier` checks the signature with the algorithms you list (no algorithm switching), the
-  expiry, and the issuer and audience you set. It never prints its key.
+  expiry, the issuer and the audience; `try_new` refuses a validation without an issuer and an
+  audience. It never prints its key.
+- *Laravel:* a session is bound to the tenant it started under; replayed on another tenant's
+  host, it is emptied before the handler runs.
 
 **Connections**
 
 - *Database per tenant:* every new connection checks it opened the tenant's database.
-- *Schema per tenant and row-level:* a shared connection is reset when it comes back to the pool
-  (tenant setting cleared, temporary tables and advisory locks dropped). A connection that can't
-  be reset, such as one left inside a transaction or, on MySQL, one with user variables, is
-  closed instead of reused.
+- *Schema per tenant and row-level:* a shared connection is reset when it comes back to the pool:
+  tenant setting cleared; temporary tables, held cursors, session settings and advisory locks
+  dropped. A connection that can't be reset, such as one left inside a transaction or, on MySQL,
+  one with user variables or changed session settings (`autocommit`), is closed instead of
+  reused.
 - *Row-level:* the pool refuses a role that bypasses Row-Level Security, policies are created
   with `FORCE ROW LEVEL SECURITY`, and `rls::audit` lists tenant tables without a policy.
 - *SQLite:* a build that still allows `ATTACH` is refused by `require_attach_disabled()`.
-- *Diesel:* the tenant is set per transaction (`set_config(..., true)`), so it can't outlive it.
+- *Diesel:* the tenant is set per transaction (`set_config(..., true)`), so it can't outlive it,
+  and session state is discarded before a connection is reused.
+- *Laravel:* a schema migrates with only itself on the `search_path`, and storage that doesn't
+  exist is never migrated. Switching tenants inside a tenant scope goes through
+  `TenantConnections::run`; a bare `Tenancy::run` there is refused, so code can't run as one
+  tenant on another's connection.
 
 **Tenants and shared stores**
 

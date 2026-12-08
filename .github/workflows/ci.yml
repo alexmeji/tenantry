@@ -10,6 +10,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Laravel for Rust's futures are large; debug-build test threads need a bigger stack.
+  RUST_MIN_STACK: "67108864"
   RUSTFLAGS: -D warnings
 
 jobs:

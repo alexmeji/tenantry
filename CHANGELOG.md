@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 2026-12-08: security fixes from the second review
+
+`tenantry` 0.2.2, `tenantry-postgres` 0.2.1, `tenantry-sqlx` 0.2.1, `tenantry-diesel` 0.2.2 and
+`tenantry-laravel` 0.2.2. Upgrade with `cargo update`. Details in
+[journal 10](docs/journal/10-second-security-review.md).
+
+### Security
+
+- `tenantry-laravel`: a PostgreSQL schema tenant with `extra_search_path(["public"])` migrated
+  into `public` when its schema was missing, or recorded its migrations in the central
+  `public.migrations`; later tenants then shared those tables. Schemas now migrate on a
+  connection with only the schema on the search path, missing storage is never migrated
+  (`Error::StorageMissing`), and `tenantry:migrate` refuses ids that aren't in the store.
+- `tenantry-laravel`: inside a tenant's connection scope, `Tenancy::run(other, ..)` ran `other`'s
+  code on the outer tenant's database. `TenantConnections::run` switches tenants with their
+  connection; `TenantConnections::guard()` and `TenantProvisioner` refuse a bare nested run.
+- `tenantry-laravel`: a session started under one tenant was honoured under every other. Sessions
+  are now bound to their tenant and emptied when replayed on another.
+- `tenantry-diesel`: temporary tables and session settings outlived the transaction and reached
+  the next tenant on the pooled connection. Connections are now reset before reuse.
+- `tenantry-sqlx`: on PostgreSQL shared pools, held cursors and session settings survived the
+  release reset; on MySQL schema per tenant, changed session settings (`autocommit = 0`) reached
+  the next tenant. Both are now reset or the connection closed. With the Performance Schema off,
+  the MySQL user-variable check passed vacuously; `build` now probes it.
+- `tenantry`: `must_match` with a bearer token answered `401` for existing tenants and `404` for
+  unknown ones, so anyone could list tenants. Both now get `401` on a bad credential.
+- `tenantry`: a tenant's custom domain could take over another tenant's subdomain or the central
+  domain. `DomainResolver::reserve` excludes your own domains; use it whenever tenants can add
+  domains.
+
+### Fixed
+
+- `tenantry`: work a fleet run or a creation starts no longer inherits the caller's tenant scope.
+  A spawner that drops a task returns an error instead of panicking, and rolls back a
+  half-created tenant. Bootstrappers are reverted when initialization is cancelled or panics,
+  and when an `Initialized` listener fails; a panicking `Ending` or `Ended` listener no longer
+  skips the reverts.
+- `tenantry-laravel`: the MySQL migration lock leaked when a migration failed or was cancelled,
+  and tenants with long ids couldn't be migrated (lock names over 64 characters). A relative
+  SQLite directory could make provisioning and connections use different files. New SQLite
+  files are created with mode `0600`.
+
+### Added
+
+- `DomainResolver::reserve`, `CachedStore::invalidate_domain`, `JwtVerifier::try_new` (which
+  refuses a validation without issuer and audience; `new` is deprecated).
+- `tenantry-laravel`: `TenantConnections::run`, `TenantConnections::guard`, `Error::StorageMissing`.
+
 ## tenantry-diesel [0.2.1] - 2026-12-08
 
 ### Fixed

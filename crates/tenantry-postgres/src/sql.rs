@@ -31,9 +31,14 @@ pub const RELEASE_ROW_LEVEL: &str =
 pub const RELEASE_SCHEMA: &str = "SELECT now() <> statement_timestamp() \
      FROM set_config('search_path', 'tenantry_no_tenant', false)";
 
-/// Drops session state a tenant may leave on a shared connection: temporary tables and session
-/// advisory locks. Not `DISCARD ALL`, which would also drop the driver's prepared statements.
-pub const DISCARD_SESSION_STATE: &str = "DISCARD TEMP; SELECT pg_advisory_unlock_all()";
+/// Drops session state a tenant may leave on a shared connection: open and held cursors,
+/// `LISTEN`s, temporary tables, sequence state, session settings and roles (back to the values the
+/// connection started with), and session advisory locks. Not `DISCARD ALL`, which would also drop
+/// the driver's prepared statements.
+///
+/// `RESET ALL` also resets the connection's no-tenant setting: run the strategy's reset after it.
+pub const DISCARD_SESSION_STATE: &str = "CLOSE ALL; UNLISTEN *; DISCARD TEMP; DISCARD SEQUENCES; \
+     RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_advisory_unlock_all()";
 
 /// Whether a database named `$1` exists.
 pub const DATABASE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)";

@@ -38,7 +38,7 @@ use crate::context::current;
 use crate::error::{BoxError, StoreError, TenancyError};
 use crate::id::TenantId;
 use crate::store::TenantStore;
-use crate::tenancy::Tenancy;
+use crate::tenancy::{TaskError, Tenancy};
 use crate::tenant::Tenant;
 
 /// The default number of tenants processed at once.
@@ -193,10 +193,12 @@ impl<S: TenantStore> ForEachTenant<S> {
                                 let result = match tenancy.spawn_task(job(tenant)).await {
                                     Ok(Ok(value)) => Outcome::Succeeded(value),
                                     Ok(Err(err)) => Outcome::Failed(err),
-                                    Err(join) if join.is_panic() => {
+                                    Err(TaskError::Panicked(_)) => {
                                         Outcome::Failed("the task panicked".into())
                                     }
-                                    Err(_) => Outcome::Failed("the task was cancelled".into()),
+                                    Err(TaskError::Unfinished) => {
+                                        Outcome::Failed("the task ended before it finished".into())
+                                    }
                                 };
                                 (id, result)
                             }

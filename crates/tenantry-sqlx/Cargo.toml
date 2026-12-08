@@ -2,7 +2,7 @@
 name = "tenantry-sqlx"
 description = "Tenant databases, schemas and row-level isolation on PostgreSQL, MySQL and SQLite for tenantry, on sqlx"
 readme = "../../README.md"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

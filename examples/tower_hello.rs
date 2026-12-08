@@ -95,6 +95,7 @@ async fn main() -> Result<(), BoxError> {
         .layer(TenancyLayer::new(
             tenancy.clone(),
             DomainResolver::new(store.clone())
+                .reserve(["example.test"])
                 .or(SubdomainResolver::new(store.clone(), ["example.test"])),
         ));
 

@@ -2,7 +2,7 @@
 name = "tenantry-laravel"
 description = "Multi-tenancy for Laravel for Rust (laravel-rust), on tenantry: a database, schema or RLS setting per tenant, under a global connection budget"
 readme = "../../README.md"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 # laravel-rust requires 1.99; the other crates keep the workspace's 1.94.
 rust-version = "1.99"

@@ -24,7 +24,7 @@ use crate::resolve::http::TokenVerifier;
 /// let mut validation = Validation::new(Algorithm::HS256);
 /// validation.set_issuer(&["https://auth.example.com"]);
 /// validation.set_audience(&["bookings-api"]);
-/// let verifier = JwtVerifier::new(DecodingKey::from_secret(secret.as_bytes())?, validation)
+/// let verifier = JwtVerifier::try_new(DecodingKey::from_secret(secret.as_bytes())?, validation)?
 ///     .claim("org");
 /// # Ok(()) }
 /// ```
@@ -33,8 +33,9 @@ use crate::resolve::http::TokenVerifier;
 ///
 /// Everything `jsonwebtoken` checks with your [`Validation`]: the signature, with only the
 /// algorithms it lists (so an attacker can't switch algorithm), and by default `exp`, with
-/// `nbf`, `iss` and `aud` when you set them. **Set the issuer and the audience**: without them,
-/// a token your identity provider issued for another application is accepted too.
+/// `nbf`, `iss` and `aud` when you set them. [`try_new`](Self::try_new) requires the issuer and
+/// the audience: without them, a token your identity provider issued for another application
+/// would be accepted too.
 ///
 /// Then the claim: a missing or `null` claim means the token carries no tenant (the resolver
 /// skips); a string must be a valid [`TenantId`]; anything else is an error.
@@ -57,10 +58,40 @@ pub struct JwtVerifier {
     claim: String,
 }
 
+/// [`JwtVerifier::try_new`] refused a `Validation` that doesn't pin the issuer and the audience.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "the JWT validation must set the issuer (`set_issuer`) and the audience (`set_audience`): \
+     otherwise a token your identity provider issued for any other application selects a tenant"
+)]
+pub struct UnpinnedValidation;
+
 impl JwtVerifier {
     /// Verifies tokens with `key` and `validation`, and reads the tenant from `tenant_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`UnpinnedValidation`] unless `validation` sets both an issuer and an audience. A key is
+    /// often shared by every application of an identity provider; without both checks, a token
+    /// issued for one of them would select a tenant in yours.
+    pub fn try_new(key: DecodingKey, validation: Validation) -> Result<Self, UnpinnedValidation> {
+        if validation.iss.is_none() || validation.aud.is_none() {
+            return Err(UnpinnedValidation);
+        }
+        Ok(Self::new_unpinned(key, validation))
+    }
+
+    /// Verifies tokens with `key` and `validation`, without requiring an issuer or an audience.
+    #[deprecated(
+        since = "0.2.2",
+        note = "use `try_new`, which refuses a validation without an issuer and an audience"
+    )]
     #[must_use]
     pub fn new(key: DecodingKey, validation: Validation) -> Self {
+        Self::new_unpinned(key, validation)
+    }
+
+    fn new_unpinned(key: DecodingKey, validation: Validation) -> Self {
         Self {
             key,
             validation,
@@ -130,7 +161,20 @@ mod tests {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&["https://auth.example.com"]);
         validation.set_audience(&["bookings"]);
-        JwtVerifier::new(DecodingKey::from_secret(SECRET).unwrap(), validation)
+        JwtVerifier::try_new(DecodingKey::from_secret(SECRET).unwrap(), validation).unwrap()
+    }
+
+    #[test]
+    fn a_validation_without_issuer_or_audience_is_refused() {
+        let key = || DecodingKey::from_secret(SECRET).unwrap();
+        let bare = Validation::new(Algorithm::HS256);
+        assert!(JwtVerifier::try_new(key(), bare.clone()).is_err());
+        let mut issuer_only = bare.clone();
+        issuer_only.set_issuer(&["https://auth.example.com"]);
+        assert!(JwtVerifier::try_new(key(), issuer_only).is_err());
+        let mut audience_only = bare;
+        audience_only.set_audience(&["bookings"]);
+        assert!(JwtVerifier::try_new(key(), audience_only).is_err());
     }
 
     fn claims(extra: Value) -> Value {

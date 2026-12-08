@@ -24,6 +24,12 @@ use crate::{Error, TenantConnections};
 /// | The budget stays full for the acquire timeout | `503 Service Unavailable` |
 /// | The tenant id doesn't make a valid name | `404 Not Found` |
 ///
+/// **Sessions are bound to their tenant.** On a route with a session (the `web` group), the
+/// session records the tenant it started under. A session cookie replayed on another tenant's
+/// host is invalidated before the handler runs, so the handler sees a new, empty session: a
+/// user signed in at `acme` is a guest at `globex`, even with one session store and one
+/// `APP_KEY` for every tenant.
+///
 /// The scope covers the handler. A streaming response body that queries the database while it
 /// is sent runs after the scope, with the application's default connection: query before you
 /// return the response.
@@ -90,8 +96,13 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let connections = self.connections.clone();
         Box::pin(async move {
-            if tenantry::current().is_err() {
+            let Ok(ctx) = tenantry::current() else {
                 return inner.call(req).await;
+            };
+            if let Some(session) = req.extensions().get::<laravel::session::Session>()
+                && let Err(err) = bind_session(session, ctx.id())
+            {
+                return Ok(rejection(&err));
             }
             match connections.scope(inner.call(req)).await {
                 Ok(result) => result,
@@ -99,6 +110,23 @@ where
             }
         })
     }
+}
+
+/// The session key that records which tenant a session belongs to.
+const SESSION_TENANT: &str = "_tenantry_tenant";
+
+/// Binds `session` to tenant `id`, or empties it if it belongs to another tenant.
+fn bind_session(session: &laravel::session::Session, id: &tenantry::TenantId) -> Result<(), Error> {
+    match session.get::<String>(SESSION_TENANT) {
+        Some(owner) if owner == id.as_str() => return Ok(()),
+        Some(owner) => {
+            tracing::warn!(tenant = %id, session_tenant = %owner, "a session from another tenant was replayed; invalidating it");
+            session.invalidate().map_err(Error::Laravel)?;
+        }
+        None => {}
+    }
+    session.put(SESSION_TENANT, id.as_str());
+    Ok(())
 }
 
 fn rejection<B: From<&'static str>>(err: &Error) -> Response<B> {
