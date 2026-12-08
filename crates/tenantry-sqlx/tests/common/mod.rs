@@ -1,7 +1,7 @@
 //! Shared helpers for the integration tests.
 //!
 //! The tests need `TENANTRY_TEST_DATABASE_URL` (a superuser URL, see `docker-compose.yml`). Without
-//! it they are skipped, unless `TENANTRY_REQUIRE_DB=1` (set in CI), where a missing database is a
+//! it they are skipped, unless `TENANTRY_REQUIRE_DB=1` (for local full runs), where a missing database is a
 //! failure rather than a silent pass.
 
 #![allow(dead_code, unreachable_pub, clippy::unwrap_used, clippy::expect_used)]

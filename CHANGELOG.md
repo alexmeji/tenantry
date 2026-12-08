@@ -134,11 +134,12 @@ Fixes from an independent security and performance review:
   ping before handing out a connection.
 - RLS policies compute the current tenant once per query instead of once per row.
 - Core: optional `serde` feature for `TenantId`; deserializing validates.
-- `docker-compose.yml` with PostgreSQL 17 and MySQL 8.4 for the integration tests, which CI
-  runs.
+- `docker-compose.yml` with PostgreSQL 17 and MySQL 8.4 for the integration tests, run
+  locally (see Contributing in the README).
 - Examples: `core_only`, `tower_hello`, `axum_sqlx` (one app on all three isolation strategies),
   `seaorm` (SeaORM on all three, with no ORM-specific integration), `fleet` (migrating and running code
   for every tenant), `jobs` (a queue with tenant envelopes), `isolation_tests` (the harness on
-  application code), and `quickstart` (the README's code).
-- CI: rustfmt, clippy, tests on Linux (with PostgreSQL) and macOS, docs, MSRV 1.94, and the core
-  built without default features.
+  application code), `engines` (one app on MySQL and SQLite), and `quickstart` (the README's
+  code).
+- CI: rustfmt, clippy, unit and SQLite tests on Linux and macOS, docs, MSRV 1.94, builds of
+  every example, and the crates built with each engine feature alone.
