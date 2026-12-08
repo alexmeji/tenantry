@@ -18,8 +18,9 @@ postgres = ["dep:tenantry-postgres", "sqlx/postgres"]
 mysql = ["sqlx/mysql"]
 ## SQLite: a database file per tenant.
 sqlite = ["sqlx/sqlite", "tokio/fs"]
-## `PgTenantStore`: tenants stored as JSON in the central PostgreSQL database.
-store = ["postgres", "dep:serde", "sqlx/json", "tenantry/serde"]
+## Tenant stores in a central database: `PgTenantStore`, `MySqlTenantStore`, `SqliteTenantStore`
+## (each with its engine's feature).
+store = ["dep:serde", "sqlx/json", "tenantry/serde"]
 
 [dependencies]
 futures-core.workspace = true
@@ -57,15 +58,15 @@ required-features = ["postgres"]
 
 [[test]]
 name = "store"
-required-features = ["store"]
+required-features = ["store", "postgres"]
 
 [[test]]
 name = "mysql"
-required-features = ["mysql"]
+required-features = ["mysql", "store"]
 
 [[test]]
 name = "sqlite"
-required-features = ["sqlite"]
+required-features = ["sqlite", "store"]
 
 [package.metadata.docs.rs]
 all-features = true

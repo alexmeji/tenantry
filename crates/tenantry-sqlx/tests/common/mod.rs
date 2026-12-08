@@ -148,3 +148,94 @@ pub async fn open_connections(admin: &PgPool, prefix: &str) -> i64 {
         .await
         .unwrap()
 }
+
+/// The same checks for every engine's tenant store. `domains` adds and removes a domain through
+/// the store's own (non-trait) methods.
+#[cfg(feature = "store")]
+pub async fn exercise_store<S>(store: &S, reusing: &S, domains: impl StoreDomains)
+where
+    S: tenantry::TenantStore<Tenant = Hotel>,
+{
+    use futures_util::TryStreamExt as _;
+    use tenantry::StoreError;
+
+    // More than one page (200 rows), to exercise keyset pagination.
+    for i in 0..450 {
+        store.insert(&hotel(&format!("h{i:03}"))).await.unwrap();
+    }
+    assert!(matches!(
+        store.insert(&hotel("h000")).await,
+        Err(StoreError::AlreadyExists(_))
+    ));
+    let all: Vec<Hotel> = store.all().try_collect().await.unwrap();
+    assert_eq!(all.len(), 450);
+    assert!(all.windows(2).all(|w| w[0].id.as_str() < w[1].id.as_str()));
+
+    let id: TenantId = "h007".parse().unwrap();
+    assert_eq!(store.find(&id).await.unwrap(), Some(hotel("h007")));
+    domains.add("Grand.Example.com", &id).await.unwrap();
+    assert!(matches!(
+        domains
+            .add("grand.example.com", &"h008".parse().unwrap())
+            .await,
+        Err(StoreError::AlreadyExists(_))
+    ));
+    assert_eq!(
+        store.find_by_domain("GRAND.example.com").await.unwrap(),
+        Some(hotel("h007"))
+    );
+    assert_eq!(
+        store.find_by_domain("other.example.com").await.unwrap(),
+        None
+    );
+
+    // Deleting a tenant removes its domains, and retires its id.
+    assert!(store.delete(&id).await.unwrap());
+    assert!(!store.delete(&id).await.unwrap());
+    assert_eq!(
+        store.find_by_domain("grand.example.com").await.unwrap(),
+        None
+    );
+    assert!(matches!(
+        store.insert(&hotel("h007")).await,
+        Err(StoreError::Retired(_))
+    ));
+    assert!(domains.release(&id).await.unwrap());
+    store.insert(&hotel("h007")).await.unwrap();
+
+    // A store that may reuse ids.
+    let h009: TenantId = "h009".parse().unwrap();
+    assert!(reusing.delete(&h009).await.unwrap());
+    reusing.insert(&hotel("h009")).await.unwrap();
+}
+
+/// The non-trait methods every tenant store has.
+#[cfg(feature = "store")]
+pub trait StoreDomains {
+    fn add(
+        &self,
+        domain: &str,
+        id: &TenantId,
+    ) -> impl Future<Output = Result<(), tenantry::StoreError>>;
+    fn release(&self, id: &TenantId) -> impl Future<Output = Result<bool, tenantry::StoreError>>;
+}
+
+/// Implements [`StoreDomains`] for a store type.
+#[cfg(feature = "store")]
+#[macro_export]
+macro_rules! store_domains {
+    ($store:ty) => {
+        impl common::StoreDomains for &$store {
+            async fn add(
+                &self,
+                domain: &str,
+                id: &tenantry::TenantId,
+            ) -> Result<(), tenantry::StoreError> {
+                self.add_domain(domain, id).await
+            }
+            async fn release(&self, id: &tenantry::TenantId) -> Result<bool, tenantry::StoreError> {
+                self.release_id(id).await
+            }
+        }
+    };
+}

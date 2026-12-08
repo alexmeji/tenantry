@@ -591,3 +591,50 @@ async fn a_user_that_cannot_check_variables_is_refused_with_advice() {
         .unwrap();
     drop_databases(&admin, &prefix).await;
 }
+
+store_domains!(tenantry_sqlx::MySqlTenantStore<Hotel>);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mysql_tenant_store() {
+    use tenantry::TenantStore as _;
+    use tenantry_sqlx::MySqlTenantStore;
+
+    let prefix = common::unique_prefix();
+    let Some(options) = options() else { return };
+    let admin = admin(&options).await;
+    let database = format!("{prefix}store");
+    sqlx::raw_sql(AssertSqlSafe(format!("CREATE DATABASE `{database}`")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let central = MySqlPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.database(&database))
+        .await
+        .unwrap();
+    let store = MySqlTenantStore::<Hotel>::new(central.clone());
+    store.setup().await.unwrap();
+    store.setup().await.unwrap(); // idempotent
+    let reusing = MySqlTenantStore::new(central.clone()).allow_id_reuse();
+    common::exercise_store(&store, &reusing, &store).await;
+
+    // A delete and an insert of the same id, racing: the insert never wins with a retired id.
+    for round in 0..20 {
+        let id = format!("r{round}");
+        store.insert(&hotel(&id)).await.unwrap();
+        let tenant_id: tenantry::TenantId = id.parse().unwrap();
+        let deleter = store.clone();
+        let delete = tokio::spawn(async move { deleter.delete(&tenant_id).await });
+        let inserter = store.clone();
+        let tenant = hotel(&id);
+        let insert = tokio::spawn(async move { inserter.insert(&tenant).await });
+        assert!(delete.await.unwrap().unwrap());
+        assert!(
+            insert.await.unwrap().is_err(),
+            "round {round}: a retired id was reused"
+        );
+    }
+
+    central.close().await;
+    drop_databases(&admin, &prefix).await;
+}

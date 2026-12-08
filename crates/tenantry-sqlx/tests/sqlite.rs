@@ -444,3 +444,30 @@ async fn leasing_per_connection_serves_more_tenants_than_fit_at_once() {
         result.unwrap();
     }
 }
+
+store_domains!(tenantry_sqlx::SqliteTenantStore<Hotel>);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sqlite_tenant_store() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use tenantry_sqlx::SqliteTenantStore;
+
+    let scratch = Scratch::new();
+    let central = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(scratch.0.join("central.sqlite"))
+                .create_if_missing(true)
+                // Without foreign keys, deleting a tenant must still remove its domains.
+                .foreign_keys(false),
+        )
+        .await
+        .unwrap();
+    let store = SqliteTenantStore::<Hotel>::new(central.clone());
+    store.setup().await.unwrap();
+    store.setup().await.unwrap(); // idempotent
+    let reusing = SqliteTenantStore::new(central.clone()).allow_id_reuse();
+    common::exercise_store(&store, &reusing, &store).await;
+    central.close().await;
+}

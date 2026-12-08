@@ -63,7 +63,7 @@ jobs:
         env:
           LIBSQLITE3_FLAGS: -DSQLITE_MAX_ATTACHED=0
           CARGO_TARGET_DIR: target/no-attach
-        run: cargo test -p tenantry-sqlx --no-default-features --features sqlite --test sqlite
+        run: cargo test -p tenantry-sqlx --no-default-features --features sqlite,store --test sqlite
       - name: Run the examples that need no server
         run: |
           cargo run -p tenantry-examples --bin core_only

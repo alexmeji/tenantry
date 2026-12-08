@@ -40,7 +40,10 @@ mod provision;
 #[cfg(feature = "postgres")]
 pub mod rls;
 mod shared;
-#[cfg(feature = "store")]
+#[cfg(all(
+    feature = "store",
+    any(feature = "postgres", feature = "mysql", feature = "sqlite")
+))]
 mod store;
 
 pub use backend::Backend;
@@ -49,8 +52,12 @@ pub use fleet::MigrateFleet;
 pub use pools::{BudgetReport, PoolStats};
 pub use provision::MigratorRef;
 pub use shared::{RowLevelMarker, SchemaMarker};
-#[cfg(feature = "store")]
+#[cfg(all(feature = "store", feature = "mysql"))]
+pub use store::{MYSQL_SETUP_SQL, MySqlTenantStore};
+#[cfg(all(feature = "store", feature = "postgres"))]
 pub use store::{PgTenantStore, SETUP_SQL};
+#[cfg(all(feature = "store", feature = "sqlite"))]
+pub use store::{SQLITE_SETUP_SQL, SqliteTenantStore};
 pub use tenantry::database::{DatabaseLocation, InvalidName, TenantWithDatabase};
 
 /// The engine-independent types. Use them through the per-engine aliases ([`postgres`],
