@@ -2,7 +2,7 @@
 name = "tenantry"
 description = "Framework-agnostic, fail-closed multi-tenancy for Rust services"
 readme = "../../README.md"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -12,7 +12,7 @@ keywords = ["multi-tenancy", "tenant", "saas", "tokio", "sqlx"]
 categories = ["database", "web-programming", "asynchronous"]
 
 [workspace.dependencies]
-tenantry = { path = "crates/tenantry", version = "0.2.0" }
+tenantry = { path = "crates/tenantry", version = "0.2.1" }
 tenantry-axum = { path = "crates/tenantry-axum", version = "0.2.0" }
 tenantry-postgres = { path = "crates/tenantry-postgres", version = "0.2.0" }
 tenantry-sqlx = { path = "crates/tenantry-sqlx", version = "0.2.0" }

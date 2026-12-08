@@ -4357,7 +4357,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "criterion",
  "futures-core",
@@ -4442,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "tenantry-laravel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "http 1.6.0",
