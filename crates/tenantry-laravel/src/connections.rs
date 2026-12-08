@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use laravel::config::database::ConnectionConfig;
-use laravel::db::DatabaseManager;
+use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::{AnyConnection, AnyTransaction, DatabaseManager, Migrations};
+use laravel_database::db::migrations::Migrator;
 use tenantry::TenantId;
 use tenantry::database::{DatabaseLocation, InvalidName, object_name, validate_prefix};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -18,6 +20,14 @@ use crate::Error;
 /// The prefix of the connection names this crate registers: tenant `acme` gets
 /// `tenantry:acme`.
 pub const CONNECTION_PREFIX: &str = "tenantry:";
+
+/// The connection for provisioning and migration locks, with the base options. `#` can't appear
+/// in a tenant id, so no tenant's connection can have this name.
+const ADMIN_CONNECTION: &str = "tenantry#admin";
+
+/// The short-lived connection [`TenantConnections::verify_role`] checks the role with.
+#[cfg(feature = "postgres")]
+const ROLE_CHECK_CONNECTION: &str = "tenantry#role-check";
 
 /// How each tenant's connection reaches its data.
 #[derive(Clone)]
@@ -346,7 +356,7 @@ impl TenantConnections {
     pub async fn verify_role(&self) -> Result<(), Error> {
         #[cfg(feature = "postgres")]
         if let Strategy::PgRowLevel { base } = &self.inner.strategy {
-            const CHECK: &str = "tenantry:role-check";
+            const CHECK: &str = ROLE_CHECK_CONNECTION;
             let manager = laravel::db::manager();
             manager.add_connection(CHECK, ConnectionConfig::postgres(base.clone()));
             let bypass = async {
@@ -435,11 +445,279 @@ impl TenantConnections {
         Ok(Some(Lease::new(slot, &self.inner)))
     }
 
+    /// The name of tenant `id`'s database, schema or file (without `.sqlite`), or `None` for
+    /// the row-level strategy, which gives tenants no storage of their own.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidName`] if the id doesn't make a valid name.
+    pub fn storage_name(&self, id: &TenantId) -> Result<Option<String>, Error> {
+        let prefix = match &self.inner.strategy {
+            #[cfg(feature = "postgres")]
+            Strategy::PgDatabase { prefix, .. } | Strategy::PgSchema { prefix, .. } => prefix,
+            #[cfg(feature = "mysql")]
+            Strategy::MySqlDatabase { prefix, .. } => prefix,
+            #[cfg(feature = "sqlite")]
+            Strategy::SqliteFile { prefix, .. } => prefix,
+            #[cfg(feature = "postgres")]
+            Strategy::PgRowLevel { .. } => return Ok(None),
+        };
+        Ok(Some(object_name(prefix, id, &DatabaseLocation::Default)?))
+    }
+
+    /// Creates tenant `id`'s database, schema or database file. Returns `false` for the
+    /// row-level strategy, which has nothing to create.
+    ///
+    /// Fails if the storage already exists: a new tenant never adopts data that was already
+    /// there. Must be called inside a Laravel application.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidName`], or the error creating the storage.
+    pub async fn create_storage(&self, id: &TenantId) -> Result<bool, Error> {
+        let Some(name) = self.storage_name(id)? else {
+            return Ok(false);
+        };
+        match &self.inner.strategy {
+            #[cfg(feature = "postgres")]
+            Strategy::PgDatabase { .. } => {
+                self.admin_statement(tenantry_postgres::sql::create_database(&name, None))
+                    .await?;
+            }
+            #[cfg(feature = "postgres")]
+            Strategy::PgSchema { .. } => {
+                self.admin_statement(tenantry_postgres::sql::create_schema(&name))
+                    .await?;
+            }
+            #[cfg(feature = "mysql")]
+            Strategy::MySqlDatabase { .. } => {
+                // `name` is `[a-z0-9_][a-z0-9_-]*`: nothing to escape inside backticks.
+                self.admin_statement(format!("CREATE DATABASE `{name}`"))
+                    .await?;
+            }
+            #[cfg(feature = "sqlite")]
+            Strategy::SqliteFile { directory, .. } => {
+                // An empty file is an empty SQLite database. `create_new` refuses an existing one.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(directory.join(format!("{name}.sqlite")))
+                    .map_err(Error::Io)?;
+            }
+            #[cfg(feature = "postgres")]
+            Strategy::PgRowLevel { .. } => return Ok(false),
+        }
+        tracing::info!(tenant = %id, "created the tenant's storage");
+        Ok(true)
+    }
+
+    /// Closes tenant `id`'s connection and drops its database, schema or database file, with
+    /// all its data. Does nothing for the row-level strategy, or if the storage doesn't exist.
+    ///
+    /// Must be called inside a Laravel application.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidName`], or the error dropping the storage.
+    pub async fn drop_storage(&self, id: &TenantId) -> Result<(), Error> {
+        let Some(name) = self.storage_name(id)? else {
+            return Ok(());
+        };
+        self.forget(id);
+        match &self.inner.strategy {
+            #[cfg(feature = "postgres")]
+            Strategy::PgDatabase { .. } => {
+                self.admin_statement(tenantry_postgres::sql::drop_database(&name))
+                    .await?;
+            }
+            #[cfg(feature = "postgres")]
+            Strategy::PgSchema { .. } => {
+                self.admin_statement(tenantry_postgres::sql::drop_schema(&name))
+                    .await?;
+            }
+            #[cfg(feature = "mysql")]
+            Strategy::MySqlDatabase { .. } => {
+                self.admin_statement(format!("DROP DATABASE IF EXISTS `{name}`"))
+                    .await?;
+            }
+            #[cfg(feature = "sqlite")]
+            Strategy::SqliteFile { directory, .. } => {
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    match std::fs::remove_file(directory.join(format!("{name}.sqlite{suffix}"))) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(Error::Io(err)),
+                    }
+                }
+            }
+            #[cfg(feature = "postgres")]
+            Strategy::PgRowLevel { .. } => {}
+        }
+        tracing::info!(tenant = %id, "dropped the tenant's storage");
+        Ok(())
+    }
+
+    /// Runs the pending `migrations` on tenant `id`'s connection, as Laravel's `migrate` does on
+    /// the default one, and returns the names of the migrations that ran. The tenant's
+    /// connection is the default connection while they run, so `db::query!` in a migration
+    /// reaches the tenant.
+    ///
+    /// On PostgreSQL and MySQL, a lock on the database server (`pg_advisory_xact_lock`,
+    /// `GET_LOCK`) is held while the tenant migrates, so two application instances never migrate
+    /// the same tenant at once. Does nothing for the row-level strategy: its tables are shared,
+    /// and migrate with the application's own migrations.
+    ///
+    /// Must be called inside a Laravel application.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidName`], [`Error::Exhausted`], or the first failing migration's error.
+    /// The migrations before it stay applied, as with Laravel's `migrate`.
+    pub async fn migrate(
+        &self,
+        id: &TenantId,
+        migrations: &Migrations,
+    ) -> Result<Vec<String>, Error> {
+        let Some(name) = self.storage_name(id)? else {
+            return Ok(Vec::new());
+        };
+        let manager = laravel::db::manager();
+        let lock = self.lock(&name).await?;
+        let lease = self.lease(&manager, id).await?;
+        let mut ran = Vec::new();
+        let result = manager
+            .using_connection(lease.name.clone(), async {
+                let migrator = Migrator {
+                    connection: manager.connection(&lease.name)?,
+                    migrations,
+                };
+                migrator.migrate(|name| ran.push(name.to_owned())).await
+            })
+            .await;
+        drop(lease);
+        if let Some(lock) = lock {
+            lock.release().await?;
+        }
+        result.map_err(Error::Laravel)?;
+        if !ran.is_empty() {
+            tracing::info!(tenant = %id, migrations = ran.len(), "migrated the tenant");
+        }
+        Ok(ran)
+    }
+
+    /// Runs `sql` on the admin connection: the base options, outside any transaction.
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    async fn admin_statement(&self, sql: String) -> Result<(), Error> {
+        self.admin()?
+            .query(AssertSqlSafe(sql))
+            .statement()
+            .await
+            .map_err(Error::Laravel)?;
+        Ok(())
+    }
+
+    /// The admin connection, registered on first use in the current application.
+    fn admin(&self) -> Result<AnyConnection, Error> {
+        let manager = laravel::db::manager();
+        if !manager
+            .connection_names()
+            .iter()
+            .any(|name| name == ADMIN_CONNECTION)
+        {
+            let config = self
+                .admin_config()
+                .ok_or(Error::Unsupported("an admin connection"))?;
+            manager.add_connection(
+                ADMIN_CONNECTION,
+                config.max_connections(ADMIN_MAX_CONNECTIONS),
+            );
+        }
+        manager.connection(ADMIN_CONNECTION).map_err(Error::Laravel)
+    }
+
+    /// The admin connection's configuration: the base options. `None` for SQLite, which has no
+    /// server.
+    fn admin_config(&self) -> Option<ConnectionConfig> {
+        match &self.inner.strategy {
+            #[cfg(feature = "postgres")]
+            Strategy::PgDatabase { base, .. }
+            | Strategy::PgSchema { base, .. }
+            | Strategy::PgRowLevel { base } => Some(ConnectionConfig::postgres(base.clone())),
+            #[cfg(feature = "mysql")]
+            Strategy::MySqlDatabase { base, .. } => Some(ConnectionConfig::mysql(base.clone())),
+            #[cfg(feature = "sqlite")]
+            Strategy::SqliteFile { .. } => None,
+        }
+    }
+
+    /// The SQL that takes the migration lock of storage `name`, and the SQL that releases it if
+    /// ending the transaction doesn't. `None` for SQLite, which has no server to hold a lock.
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mysql")),
+        allow(unused_variables)
+    )]
+    fn lock_sql(&self, name: &str) -> Option<(String, Option<String>)> {
+        // `name` is `[a-z0-9_][a-z0-9_-]*`: nothing to escape inside quotes.
+        match &self.inner.strategy {
+            #[cfg(feature = "postgres")]
+            Strategy::PgDatabase { .. }
+            | Strategy::PgSchema { .. }
+            | Strategy::PgRowLevel { .. } => Some((
+                format!("SELECT pg_advisory_xact_lock(hashtext('tenantry.migrate.{name}'))::text"),
+                None,
+            )),
+            #[cfg(feature = "mysql")]
+            Strategy::MySqlDatabase { .. } => Some((
+                format!("SELECT GET_LOCK('tenantry.migrate.{name}', -1)"),
+                Some(format!("SELECT RELEASE_LOCK('tenantry.migrate.{name}')")),
+            )),
+            #[cfg(feature = "sqlite")]
+            Strategy::SqliteFile { .. } => None,
+        }
+    }
+
+    /// Takes the migration lock of storage `name`, on the database server. `None` on SQLite.
+    async fn lock(&self, name: &str) -> Result<Option<MigrationLock>, Error> {
+        let Some((take, release)) = self.lock_sql(name) else {
+            return Ok(None);
+        };
+        // A transaction keeps the one physical connection that holds the lock until it ends.
+        let mut tx = self.admin()?.begin().await.map_err(Error::Laravel)?;
+        tx.query(AssertSqlSafe(take))
+            .select()
+            .await
+            .map_err(Error::Laravel)?;
+        Ok(Some(MigrationLock { tx, release }))
+    }
+
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, Slot>> {
         self.inner
             .slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The most connections the admin connection opens: provisioning and migration locks only.
+const ADMIN_MAX_CONNECTIONS: u32 = 4;
+
+/// A held migration lock. Released by [`release`](Self::release), or by the database server if
+/// the connection is lost.
+struct MigrationLock {
+    tx: AnyTransaction<'static>,
+    release: Option<String>,
+}
+
+impl MigrationLock {
+    async fn release(mut self) -> Result<(), Error> {
+        if let Some(release) = self.release.take() {
+            self.tx
+                .query(AssertSqlSafe(release))
+                .select()
+                .await
+                .map_err(Error::Laravel)?;
+        }
+        self.tx.commit().await.map_err(Error::Laravel)
     }
 }
 

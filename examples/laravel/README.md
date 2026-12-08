@@ -122,7 +122,34 @@ async fn rooms() -> laravel::Result<Json<Vec<Room>>> {
 
 No tenant id, no filter: the default connection is the hotel's.
 
-## 6. Jobs and commands
+## 6. Provision new hotels
+
+Keep the hotels' migrations in their own directory, and let a `TenantProvisioner` create and
+migrate each new hotel's database:
+
+```rust
+laravel::db::migrations!(fn tenant_migrations = "database/tenant_migrations");
+
+let tenancy = Tenancy::builder(store.clone())
+    .spawner(tenantry_laravel::spawn) // provisioning runs in its own task: keep Laravel in it
+    .listener_with({
+        let connections = connections.clone();
+        move |events| TenantProvisioner::new(connections, events).migrations(tenant_migrations())
+    })
+    .build();
+
+tenancy.create(Hotel { id: "acme".parse()?, name: "Acme".into() }).await?;
+// hotel_acme exists and is migrated; if anything failed, nothing is left behind.
+```
+
+Add `.migrations(tenancy.clone(), tenant_migrations())` to the provider to get a
+`tenantry:migrate` command, which brings every hotel up to date after a deploy:
+
+```shell
+./app tenantry:migrate --force
+```
+
+## 7. Jobs and commands
 
 Outside a request, enter the hotel's scope yourself:
 
@@ -131,6 +158,9 @@ tenancy
     .run(hotel, connections.scope(async { send_invoices().await }))
     .await??;
 ```
+
+The runnable [`hotels`](../../crates/tenantry-laravel/examples/hotels.rs) example does all of
+this with SQLite.
 
 ## Before production
 

@@ -1,4 +1,5 @@
-//! A Laravel for Rust application with a SQLite database per hotel.
+//! A Laravel for Rust application with a SQLite database per hotel, created and migrated when
+//! the hotel is.
 //!
 //! ```sh
 //! cargo run -p tenantry-laravel --example hotels --features sqlite
@@ -7,20 +8,24 @@
 //! curl -H 'Host: umbrella.localhost' http://127.0.0.1:3000/api/rooms   # 404: no such hotel
 //! ```
 //!
-//! The `/api/rooms` handler has no tenant code at all: it queries the default connection, which for
-//! each request is that hotel's database.
+//! The `/api/rooms` handler has no tenant code at all: it queries the default connection, which
+//! for each request is that hotel's database.
+
+// The tenant migrations have a `pub` `migrate`, as Laravel requires.
+#![allow(unreachable_pub)]
 
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
-use laravel::db::sqlx::sqlite::SqliteConnectOptions;
-use laravel::db::sqlx::{ConnectOptions, Connection};
 use laravel::http::Json;
 use tenantry::resolve::http::SubdomainResolver;
 use tenantry::{InMemoryStore, Tenancy, Tenant, TenantId};
-use tenantry_laravel::{Group, TenancyServiceProvider, TenantConnections};
+use tenantry_laravel::{Group, TenancyServiceProvider, TenantConnections, TenantProvisioner};
 use tenantry_tower::TenancyLayer;
+
+// The hotels' own migrations, apart from the application's.
+laravel::db::migrations!(fn tenant_migrations = "examples/tenant_migrations");
 
 #[derive(Clone)]
 struct Hotel {
@@ -50,42 +55,36 @@ async fn rooms() -> laravel::Result<Json<Vec<Room>>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A database file per hotel, each with its own rooms.
     let dir = std::env::temp_dir().join("tenantry-laravel-hotels");
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
-    for (hotel, rooms) in [
-        ("acme", "(101, 'single'), (102, 'double')"),
-        ("globex", "(1, 'suite')"),
-    ] {
-        let file = dir.join(format!("hotel_{hotel}.sqlite"));
-        let _ = std::fs::remove_file(&file);
-        let mut conn = SqliteConnectOptions::new()
-            .filename(file)
-            .create_if_missing(true)
-            .connect()
-            .await?;
-        laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(format!(
-            "CREATE TABLE rooms (number INTEGER NOT NULL, kind TEXT NOT NULL); \
-             INSERT INTO rooms VALUES {rooms}"
-        )))
-        .execute(&mut conn)
-        .await?;
-        conn.close().await?;
-    }
 
-    // The hotels. A real application would use a database-backed store (tenantry-sqlx has one).
-    let store = InMemoryStore::with_tenants(["acme", "globex"].map(|id| Hotel {
-        id: id.parse().expect("valid id"),
-    }));
-    let tenancy = Tenancy::builder(store.clone()).build();
-    let layer = TenancyLayer::new(tenancy, SubdomainResolver::new(store, ["localhost"]));
+    // A database file per hotel, `hotel_{id}.sqlite`, under a budget of 20 connections.
     let connections = TenantConnections::sqlite_files(&dir, "hotel_")?
         .global_max_connections(20)
         .per_tenant_max_connections(2)
         .build()?;
 
+    // The hotels. A real application would use a database-backed store (tenantry-sqlx has one).
+    let store = InMemoryStore::<Hotel>::new();
+    let tenancy = Tenancy::builder(store.clone())
+        // Creation runs in a task of its own: keep the Laravel application in it.
+        .spawner(tenantry_laravel::spawn)
+        // Every new hotel gets its database file, migrated.
+        .listener_with({
+            let connections = connections.clone();
+            move |events| {
+                TenantProvisioner::new(connections, events).migrations(tenant_migrations())
+            }
+        })
+        .build();
+    let layer = TenancyLayer::new(
+        tenancy.clone(),
+        SubdomainResolver::new(store, ["localhost"]),
+    );
+
     let app = Application::configure()
-        .replace_env(Env::default())
+        .replace_env(Env::from_iter([("APP_ENV", "local")]))
         .with_config(|config, _| {
             config.database.default = "central".into();
             config
@@ -99,9 +98,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         })
         .with_providers(|providers| {
-            providers.add(TenancyServiceProvider::new(layer, connections).group(Group::Api));
+            providers.add(
+                TenancyServiceProvider::new(layer, connections.clone())
+                    .group(Group::Api)
+                    // Registers the `tenantry:migrate` command, for an application whose
+                    // binary runs commands (`fn main() -> ExitCode { app::configure().run() }`).
+                    .migrations(tenancy.clone(), tenant_migrations()),
+            );
         })
         .create();
+
+    // Sign up two hotels, then give them rooms, each in its own database.
+    app.scope({
+        let (tenancy, connections) = (tenancy.clone(), connections.clone());
+        async move || -> Result<(), Box<dyn std::error::Error>> {
+            for (id, rooms) in [
+                ("acme", "(101, 'single'), (102, 'double')"),
+                ("globex", "(1, 'suite')"),
+            ] {
+                let hotel = Hotel { id: id.parse()? };
+                tenancy.create(hotel.clone()).await?;
+                let sql = format!("INSERT INTO rooms (number, kind) VALUES {rooms}");
+                tenancy
+                    .run(
+                        hotel,
+                        connections.scope(async {
+                            db::default_connection()?
+                                .query(db::sqlx::AssertSqlSafe(sql))
+                                .insert()
+                                .await
+                        }),
+                    )
+                    .await??
+                    // `laravel::Error` isn't a `std::error::Error`.
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        }
+    })
+    .await?;
 
     app.serve("127.0.0.1:3000").await?;
     Ok(())

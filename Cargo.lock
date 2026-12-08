@@ -4447,6 +4447,7 @@ dependencies = [
  "futures-util",
  "http 1.6.0",
  "laravel-rust",
+ "laravel-rust-database",
  "serde",
  "tenantry",
  "tenantry-postgres",

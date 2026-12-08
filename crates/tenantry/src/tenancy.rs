@@ -53,7 +53,15 @@ struct Inner<S> {
     store: S,
     bootstrappers: Vec<Box<dyn DynBootstrapper>>,
     listeners: Vec<Box<dyn DynListener>>,
+    spawner: Option<Spawner>,
 }
+
+/// Starts a task for [`Tenancy`]'s own background work. See [`TenancyBuilder::spawner`].
+pub type Spawner = Arc<
+    dyn Fn(futures_util::future::BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()>
+        + Send
+        + Sync,
+>;
 
 impl<S> Clone for Tenancy<S> {
     fn clone(&self) -> Self {
@@ -87,12 +95,52 @@ impl<S: TenantStore> Tenancy<S> {
             store,
             bootstrappers: Vec::new(),
             listeners: Vec::new(),
+            spawner: None,
         }
     }
 
     /// The tenant store.
     pub fn store(&self) -> &S {
         &self.inner.store
+    }
+
+    /// Runs `fut` in a task of its own, in the current tenant scope, through the
+    /// [spawner](TenancyBuilder::spawner) if one is set. The returned future yields `fut`'s
+    /// output, or the task's `JoinError` if it panicked or was cancelled.
+    pub(crate) fn spawn_task<F>(
+        &self,
+        fut: F,
+    ) -> impl Future<Output = Result<F::Output, tokio::task::JoinError>> + Send + 'static
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let unit = {
+            let slot = Arc::clone(&slot);
+            async move {
+                let output = fut.await;
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(output);
+            }
+        };
+        let unit: futures_util::future::BoxFuture<'static, ()> = match Scope::current() {
+            Some(scope) => Box::pin(scope.enter(unit)),
+            None => Box::pin(unit),
+        };
+        let handle = match &self.inner.spawner {
+            Some(spawner) => spawner(unit),
+            None => tokio::spawn(unit),
+        };
+        async move {
+            handle.await?;
+            let output = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            Ok(output.expect("a task that finished stored its output"))
+        }
     }
 
     /// Initializes tenancy for `tenant`, runs `fut` as that tenant, then ends tenancy.
@@ -255,7 +303,7 @@ impl<S: TenantStore> Tenancy<S> {
         self.dispatch(&TenancyEvent::Creating { tenant: &tenant })
             .await?;
         let this = self.clone();
-        let finish = crate::spawn(async move {
+        let finish = self.spawn_task(async move {
             this.inner.store.insert(&tenant).await?;
             if let Err(err) = this
                 .dispatch(&TenancyEvent::Created { tenant: &tenant })
@@ -430,6 +478,7 @@ pub struct TenancyBuilder<S> {
     store: S,
     bootstrappers: Vec<Box<dyn DynBootstrapper>>,
     listeners: Vec<ListenerSpec<S>>,
+    spawner: Option<Spawner>,
 }
 
 /// A listener, or a function that builds one once the [`Events`] handle exists.
@@ -471,6 +520,35 @@ impl<S: TenantStore> TenancyBuilder<S> {
         self
     }
 
+    /// Starts the tasks that `Tenancy` runs its own work in (a tenant's creation, which runs to
+    /// the end even if the caller is cancelled, and each tenant of a fleet run) with `spawn`
+    /// instead of [`tokio::spawn`].
+    ///
+    /// For frameworks that keep their own context in task-locals, which a plain `tokio::spawn`
+    /// loses: listeners and fleet work then run inside it. The tenant scope is carried over
+    /// either way.
+    ///
+    /// ```no_run
+    /// # use tenantry::{InMemoryStore, Tenancy, Tenant, TenantId};
+    /// # #[derive(Clone)] struct Hotel { id: TenantId }
+    /// # impl Tenant for Hotel { fn id(&self) -> &TenantId { &self.id } }
+    /// # fn my_framework_spawn(f: futures_util::future::BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()> { tokio::spawn(f) }
+    /// let tenancy = Tenancy::builder(InMemoryStore::<Hotel>::new())
+    ///     .spawner(|task| my_framework_spawn(task))
+    ///     .build();
+    /// ```
+    #[must_use]
+    pub fn spawner<F>(mut self, spawn: F) -> Self
+    where
+        F: Fn(futures_util::future::BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.spawner = Some(Arc::new(spawn));
+        self
+    }
+
     /// Builds the `Tenancy`.
     #[must_use]
     pub fn build(self) -> Tenancy<S> {
@@ -489,6 +567,7 @@ impl<S: TenantStore> TenancyBuilder<S> {
                     }),
                 })
                 .collect(),
+            spawner: self.spawner,
         });
         Tenancy { inner }
     }

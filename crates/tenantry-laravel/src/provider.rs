@@ -11,7 +11,10 @@ use tenantry::TenantStore;
 use tenantry::resolve::TenantResolver;
 use tenantry_tower::TenancyLayer;
 
-use crate::{TenantConnectionLayer, TenantConnections};
+use laravel::db::Migrations;
+use tenantry::Tenancy;
+
+use crate::{MigrateTenants, TenantConnectionLayer, TenantConnections, TenantFleet};
 
 /// Which middleware group gets tenancy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +54,7 @@ pub struct TenancyServiceProvider<S, R> {
     tenancy: TenancyLayer<S, R>,
     connections: TenantConnections,
     group: Group,
+    fleet: Option<TenantFleet>,
 }
 
 impl<S, R> fmt::Debug for TenancyServiceProvider<S, R> {
@@ -74,7 +78,20 @@ where
             tenancy,
             connections,
             group: Group::Web,
+            fleet: None,
         }
+    }
+
+    /// The tenant migrations: registers [`TenantFleet`] as a service and the `tenantry:migrate`
+    /// command, which runs them on every tenant (`tenantry:migrate --help`).
+    #[must_use]
+    pub fn migrations(mut self, tenancy: Tenancy<S>, migrations: Migrations) -> Self {
+        self.fleet = Some(TenantFleet::new(
+            tenancy,
+            self.connections.clone(),
+            migrations,
+        ));
+        self
     }
 
     /// The middleware group that gets tenancy (default [`Group::Web`]).
@@ -91,6 +108,10 @@ where
     R: TenantResolver<Parts, Tenant = S::Tenant>,
 {
     fn register(&self, app: &mut Registrar) {
+        if let Some(fleet) = &self.fleet {
+            app.instance(fleet.clone());
+            app.commands().add::<MigrateTenants>();
+        }
         let tenancy = layer(self.tenancy.clone());
         let connections = layer(TenantConnectionLayer::new(self.connections.clone()));
         let middleware = app.middleware();

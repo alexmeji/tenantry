@@ -51,5 +51,5 @@ pub use id::{InvalidTenantId, MAX_LEN as MAX_TENANT_ID_LEN, TenantId};
 pub use job::{JobError, TenantEnvelope};
 pub use propagate::{FutureExt, Scoped, spawn, spawn_blocking};
 pub use store::{InMemoryStore, TenantStore};
-pub use tenancy::{Events, Tenancy, TenancyBuilder};
+pub use tenancy::{Events, Spawner, Tenancy, TenancyBuilder};
 pub use tenant::{AnyTenant, Tenant};

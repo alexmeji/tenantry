@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `TenancyBuilder::spawner`: starts the tasks `Tenancy` runs its own work in (a creation's
+  `Created` listeners, each tenant of a fleet run) with a function of yours instead of
+  `tokio::spawn`, so frameworks that keep their context in task-locals keep it there.
+- `tenantry-laravel` provisioning: `TenantProvisioner` creates and migrates a new tenant's
+  database, schema or file with Laravel migrations, and removes it all again if any step fails;
+  `TenantConnections::{create_storage, drop_storage, migrate}`, the latter under a lock on the
+  database server on PostgreSQL and MySQL; `TenantFleet` and the `tenantry:migrate` command migrate
+  every tenant; `tenantry_laravel::spawn` for `TenancyBuilder::spawner`.
 - `tenantry-laravel`: multi-tenancy for Laravel for Rust. `TenantConnections` registers a Laravel
   connection per tenant (a PostgreSQL or MySQL database, a SQLite file, a PostgreSQL schema, or
   Row-Level Security) under a global connection budget with LRU eviction of idle connections;
@@ -16,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TenancyServiceProvider` installs both with `TenancyLayer`, refuses a role that bypasses RLS,
   and warns about database-backed stores that would follow the tenant's connection. Needs Rust
   1.99.
+
+### Fixed
+
+- `tenantry-laravel`: the connection that `verify_role` opens was named `tenantry:role-check`,
+  the name a tenant with the id `role-check` would get. Internal connections now use `#`, which a
+  tenant id can't contain.
 
 ## [0.2.0] - 2026-12-07
 

@@ -81,6 +81,58 @@ once. Size those numbers for the tenants you serve concurrently, and keep
 `global_max_connections` times the number of application instances under the database server's
 connection limit.
 
+## Provisioning and migrations
+
+Keep the tenants' migrations in a directory of their own, apart from the application's, and give
+them to a `TenantProvisioner`:
+
+```rust,ignore
+laravel::db::migrations!(fn tenant_migrations = "database/tenant_migrations");
+
+let tenancy = Tenancy::builder(store.clone())
+    .spawner(tenantry_laravel::spawn)
+    .listener_with({
+        let connections = connections.clone();
+        move |events| {
+            TenantProvisioner::new(connections, events)
+                .migrations(tenant_migrations())
+                .drop_storage_on_delete() // optional: deleting a tenant drops its data
+        }
+    })
+    .build();
+```
+
+When `tenancy.create(hotel)` returns `Ok`, the hotel's database (or schema, or file) exists and
+its migrations have run, with the hotel's connection as the default, so `db::query!` in a
+migration reaches the hotel. If any step fails, what was created is dropped and the tenant record
+is removed: there are no half-created tenants. Storage that already exists is never adopted.
+
+`spawner(tenantry_laravel::spawn)` is required: `create` runs the provisioning in a task of its
+own, so it finishes even if the request that started it is cancelled, and that task needs the
+Laravel application.
+
+To run new tenant migrations on every tenant, register them with the provider, which adds a
+`tenantry:migrate` command:
+
+```rust,ignore
+TenancyServiceProvider::new(layer, connections)
+    .migrations(tenancy.clone(), tenant_migrations())
+```
+
+```shell
+./app tenantry:migrate --force                    # every tenant, 4 at a time
+./app tenantry:migrate acme globex --force        # only these
+./app tenantry:migrate --concurrency 16 --continue-on-error --force
+```
+
+As with Laravel's `migrate`, it asks for `--force` in production (or when `APP_ENV` is unset).
+On PostgreSQL and MySQL, each tenant migrates under a lock on the database server, so two
+instances that deploy at once never run the same tenant's migrations twice. Application code can
+do the same through the `TenantFleet` service.
+
+The row-level strategy has nothing per tenant to create or migrate: its tables are shared, and
+migrate with the application's own migrations.
+
 ## Outside a request
 
 Jobs, commands and spawned tasks run tenant work with `Tenancy::run` and `TenantConnections::scope`:
@@ -91,7 +143,8 @@ tenancy
     .await??;
 ```
 
-After deleting a tenant, `connections.forget(&id)` closes its connection right away.
+With a `TenantProvisioner`, deleting a tenant also closes its connection; without one, call
+`connections.forget(&id)`.
 
 ## Framework stores
 
@@ -113,5 +166,5 @@ it reads and writes sessions with the application's connection.
 - A connection handle kept past the request (in a static, or in a task started with
   `tokio::spawn`) keeps its pool open after the connection is evicted, outside the budget. Start
   such tasks with `TenantConnections::scope`.
-- Provisioning (creating databases or schemas, running migrations for every tenant) is not part of
-  this crate yet. `tenantry-sqlx` can do it against the same server.
+- The migrator comes from `laravel-rust-database`, which `laravel-rust` doesn't re-export: a new
+  `laravel-rust` release may need a new `tenantry-laravel` release.

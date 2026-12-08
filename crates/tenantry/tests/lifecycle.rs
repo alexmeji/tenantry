@@ -532,3 +532,65 @@ async fn a_cached_store_forgets_an_updated_tenant() {
         "Acme Spa"
     );
 }
+
+tokio::task_local! {
+    /// Stands in for a framework's own context, which a plain `tokio::spawn` would lose.
+    static FRAMEWORK: &'static str;
+}
+
+/// Records the framework context its `Created` listener runs in.
+struct SeesFramework(std::sync::Arc<std::sync::Mutex<Vec<Option<&'static str>>>>);
+
+impl tenantry::Listener for SeesFramework {
+    async fn handle(&self, event: &tenantry::TenancyEvent<'_>) -> Result<(), tenantry::BoxError> {
+        if matches!(event, tenantry::TenancyEvent::Created { .. }) {
+            self.0.lock().unwrap().push(FRAMEWORK.try_with(|f| *f).ok());
+        }
+        Ok(())
+    }
+}
+
+/// `Tenancy` starts its own tasks (a creation's `Created` listeners, each tenant of a fleet run)
+/// with the configured spawner, so a framework's task-locals reach listeners and fleet work.
+#[tokio::test]
+async fn the_spawner_starts_creation_and_fleet_tasks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tenancy = Tenancy::builder(store(&["globex"]))
+        .spawner({
+            let spawned = Arc::clone(&spawned);
+            move |task| {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                let framework = FRAMEWORK.get();
+                tokio::spawn(FRAMEWORK.scope(framework, task))
+            }
+        })
+        .listener(SeesFramework(Arc::clone(&seen)))
+        .build();
+
+    FRAMEWORK
+        .scope("laravel", async {
+            tenancy.create(hotel("acme")).await.unwrap();
+            assert_eq!(spawned.load(Ordering::SeqCst), 1);
+            assert_eq!(*seen.lock().unwrap(), [Some("laravel")]);
+
+            let report = tenancy
+                .for_each_tenant()
+                .each(|_tenant| async move {
+                    Ok::<_, tenantry::BoxError>(FRAMEWORK.try_with(|f| *f).ok())
+                })
+                .await;
+            assert!(report.is_success());
+            assert!(
+                report
+                    .succeeded()
+                    .all(|(_, framework)| *framework == Some("laravel"))
+            );
+            // One task per tenant: globex and acme.
+            assert_eq!(spawned.load(Ordering::SeqCst), 3);
+        })
+        .await;
+}

@@ -178,6 +178,7 @@ impl<S: TenantStore> ForEachTenant<S> {
             })
             .map(|item| {
                 let (job, stop) = (Arc::clone(&job), Arc::clone(&stop));
+                let tenancy = self.tenancy.clone();
                 async move {
                     let start = Instant::now();
                     let (id, result) = match item {
@@ -189,7 +190,7 @@ impl<S: TenantStore> ForEachTenant<S> {
                             } else {
                                 // A task per tenant: a panic is caught by the `JoinHandle`
                                 // instead of unwinding through the whole run.
-                                let result = match tokio::spawn(job(tenant)).await {
+                                let result = match tenancy.spawn_task(job(tenant)).await {
                                     Ok(Ok(value)) => Outcome::Succeeded(value),
                                     Ok(Err(err)) => Outcome::Failed(err),
                                     Err(join) if join.is_panic() => {

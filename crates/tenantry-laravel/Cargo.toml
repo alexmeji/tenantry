@@ -21,8 +21,11 @@ mysql = ["laravel/database-mysql"]
 sqlite = ["laravel/database-sqlite"]
 
 [dependencies]
+futures-util.workspace = true
 http.workspace = true
 laravel = { package = "laravel-rust", version = "0.2", default-features = false, features = ["database"] }
+# The migrator, which `laravel-rust` doesn't re-export. Same version as `laravel-rust`, which pins it.
+laravel_database = { package = "laravel-rust-database", version = "0.2", default-features = false, features = ["database"] }
 tenantry = { workspace = true, features = ["http"] }
 tenantry-postgres = { workspace = true, optional = true }
 tenantry-tower.workspace = true

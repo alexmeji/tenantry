@@ -10,6 +10,9 @@
 //! - [`TenantConnectionLayer`]: makes the tenant's connection the default for each request.
 //! - [`TenancyServiceProvider`]: installs [`TenancyLayer`](tenantry_tower::TenancyLayer) and
 //!   [`TenantConnectionLayer`] in a middleware group, and checks the setup at boot.
+//! - [`TenantProvisioner`]: creates and migrates each new tenant's database, schema or file,
+//!   with Laravel migrations of its own; [`TenantFleet`] and the `tenantry:migrate` command
+//!   bring every tenant up to date.
 //!
 //! Tenant resolution, authorization, the uniform `404` for unknown and forbidden tenants, events
 //! and bootstrappers are tenantry's own; see the [`tenantry`] documentation.
@@ -18,18 +21,30 @@
 //! use laravel::Application;
 //! use tenantry::Tenancy;
 //! use tenantry::resolve::http::SubdomainResolver;
-//! use tenantry_laravel::{TenancyServiceProvider, TenantConnections};
+//! use tenantry_laravel::{TenancyServiceProvider, TenantConnections, TenantProvisioner};
 //! use tenantry_tower::TenancyLayer;
+//!
+//! // The tenants' own migrations, apart from the application's.
+//! laravel::db::migrations!(fn tenant_migrations = "database/tenant_migrations");
 //!
 //! let connections = TenantConnections::postgres_database(&tenants_url, "hotel_")?
 //!     .global_max_connections(200)
 //!     .build()?;
-//! let tenancy = Tenancy::builder(store.clone()).build();
-//! let layer = TenancyLayer::new(tenancy, SubdomainResolver::new(store, ["example.com"]));
+//! let tenancy = Tenancy::builder(store.clone())
+//!     .spawner(tenantry_laravel::spawn)
+//!     .listener_with({
+//!         let connections = connections.clone();
+//!         move |events| TenantProvisioner::new(connections, events).migrations(tenant_migrations())
+//!     })
+//!     .build();
+//! let layer = TenancyLayer::new(tenancy.clone(), SubdomainResolver::new(store, ["example.com"]));
 //!
 //! Application::configure()
 //!     .with_providers(|providers| {
-//!         providers.add(TenancyServiceProvider::new(layer, connections));
+//!         providers.add(
+//!             TenancyServiceProvider::new(layer, connections)
+//!                 .migrations(tenancy.clone(), tenant_migrations()),
+//!         );
 //!     })
 //!     .create();
 //! ```
@@ -54,13 +69,36 @@ compile_error!(
     "tenantry-laravel needs at least one of the features `postgres`, `mysql` and `sqlite`"
 );
 
+mod command;
 mod connections;
 mod layer;
 mod provider;
+mod provision;
 
+pub use command::MigrateTenants;
 pub use connections::{CONNECTION_PREFIX, TenantConnections, TenantConnectionsBuilder};
 pub use layer::{TenantConnectionLayer, TenantConnectionService};
 pub use provider::{Group, TenancyServiceProvider};
+pub use provision::{MigrationOutcome, TenantFleet, TenantProvisioner};
+
+/// Starts a task with [`laravel::task::spawn`], which keeps the application's context. Pass it
+/// to [`TenancyBuilder::spawner`](tenantry::TenancyBuilder::spawner):
+///
+/// ```ignore
+/// let tenancy = Tenancy::builder(store).spawner(tenantry_laravel::spawn).build();
+/// ```
+///
+/// `Tenancy::create` runs the `Created` listeners in a task of their own, so a creation that has
+/// started finishes even if the caller is cancelled. Started with plain `tokio::spawn`, that task
+/// would lose the Laravel application, and [`TenantProvisioner`] couldn't reach the database
+/// manager.
+///
+/// # Panics
+///
+/// Outside a Laravel application, like `laravel::task::spawn`.
+pub fn spawn(task: futures_util::future::BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()> {
+    laravel::task::spawn(task)
+}
 
 /// What went wrong.
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +126,12 @@ pub enum Error {
          role without it"
     )]
     RoleBypassesRls,
+    /// A filesystem error, creating or removing a SQLite database file.
+    #[error(transparent)]
+    Io(std::io::Error),
+    /// The strategy doesn't support this operation.
+    #[error("not supported by this strategy: {0}")]
+    Unsupported(&'static str),
     /// An error from Laravel.
     #[error("{0}")]
     Laravel(laravel::Error),
