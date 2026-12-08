@@ -206,11 +206,25 @@ pub(crate) const ADMIN_MAX_CONNECTIONS: u32 = 2;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 /// The settings of an [`AdminServer`].
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct AdminConfig<O> {
     pub(crate) admin: Option<std::result::Result<O, sqlx::Error>>,
     pub(crate) tenant: Option<O>,
     pub(crate) template: Option<String>,
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl<O> fmt::Debug for AdminConfig<O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The options hold the password: show only whether they are set.
+        f.debug_struct("AdminConfig")
+            .field(
+                "admin",
+                &self.admin.as_ref().map(|r| r.as_ref().map(|_| "..")),
+            )
+            .field("tenant", &self.tenant.as_ref().map(|_| ".."))
+            .field("template", &self.template)
+            .finish()
+    }
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]

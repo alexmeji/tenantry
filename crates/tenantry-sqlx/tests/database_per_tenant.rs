@@ -435,3 +435,17 @@ async fn concurrent_migrations_of_one_tenant_do_not_collide() {
     drop((a, b));
     common::drop_databases(&admin, &prefix).await;
 }
+
+#[test]
+fn the_builder_does_not_print_credentials() {
+    let builder = TenantPools::builder()
+        .admin_url("postgres://admin:SuperSecretPg@db.internal/postgres")
+        .tenant_options(
+            "postgres://app:AnotherSecret@db.internal/x"
+                .parse()
+                .unwrap(),
+        );
+    let printed = format!("{builder:?}");
+    assert!(!printed.contains("SuperSecretPg"), "{printed}");
+    assert!(!printed.contains("AnotherSecret"), "{printed}");
+}

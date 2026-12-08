@@ -383,3 +383,10 @@ fn row_level_is_postgres_only() {
     }
     let _: Option<tenantry_sqlx::generic::RowLevel<MySql>> = None;
 }
+
+#[test]
+fn the_builder_does_not_print_credentials() {
+    let builder = TenantPools::builder().admin_url("mysql://root:SuperSecretMy@db.internal/mysql");
+    let printed = format!("{builder:?}");
+    assert!(!printed.contains("SuperSecretMy"), "{printed}");
+}
