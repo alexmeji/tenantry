@@ -1,0 +1,5 @@
+flowchart LR
+    R([request for acme]) --> C{strategy}
+    C -->|database per tenant| P1[acme's pool] --> D1[(database hotel_acme)]
+    C -->|schema per tenant| P2[shared pool<br/>search_path = hotel_acme] --> D2[(shared database<br/>schema hotel_acme)]
+    C -->|row-level| P3[shared pool<br/>tenantry.tenant_id = acme] --> D3[(shared tables<br/>RLS keeps acme's rows)]

@@ -1,0 +1,23 @@
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant L as TenancyLayer
+    participant S as Tenant store<br/>(CachedStore)
+    participant T as Tenancy::run
+    participant H as Your handler
+    participant P as Tenant pools
+    participant D as acme's data
+
+    C->>L: GET /rooms (Host: acme.example.com)
+    L->>S: resolve "acme"
+    alt unknown, malformed or not authorized
+        L-->>C: 404 Not Found (the same for all three)
+    end
+    L->>T: run as acme
+    Note over T: bootstrappers, Initializing / Initialized events,<br/>task-scoped tenant context
+    T->>H: call the handler
+    H->>P: TenantDb::current()
+    P->>D: a connection bound to acme<br/>(its database, search_path or RLS setting)
+    D-->>H: rows of acme only
+    H-->>C: 200 OK
+    Note over T: Ending / Ended: nothing to reset,<br/>the context ends with the task

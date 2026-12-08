@@ -1,0 +1,12 @@
+flowchart TB
+    subgraph Budget["global_max_connections = 100"]
+        A["acme pool (5)<br/>in use"]
+        G["globex pool (5)<br/>in use"]
+        I["initech pool (5)<br/>idle, least recently used"]
+        F["free units"]
+    end
+    N([request for umbrella]) --> Q{room in the budget?}
+    Q -->|yes| F
+    Q -->|no| E{an idle pool?}
+    E -->|yes| X["close initech's pool,<br/>open umbrella's"]
+    E -->|no, all in use| W["wait up to acquire_timeout,<br/>then Exhausted (503)"]
