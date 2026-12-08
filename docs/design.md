@@ -140,6 +140,20 @@ Small adjustments made while implementing, recorded so this document stays accur
     can't both succeed. `verify()` returns `Unsupported`, as there is no server limit.
   - No row-level mode outside PostgreSQL: neither MySQL nor SQLite has row-level security, and a
     query filter isn't isolation the database enforces.
+- **After M5: security and performance review.** An independent review, with each finding
+  reproduced against real databases, led to these changes (journal 07):
+  - Shared connections are cleaned on release, beyond the tenant setting (see the threat table).
+  - `Tenancy::create` finishes in its own task once the tenant is stored, so a cancelled caller
+    can't leave a stored tenant without its database.
+  - A lease has one deadline for everything it waits on; evicted pools close in the background,
+    keeping their budget until their connections are gone; waiters wake on lease release.
+  - Hooks must not fail on a tenant-specific problem: sqlx retries a failing `after_connect` until
+    the timeout. MySQL falls back to the empty database when the tenant's is missing.
+  - Reserved names, a stricter `rls::audit`, canonical ids in RLS policies, credentials kept out
+    of `Debug`, a drop guard for the draining mark, and two host-resolution edge cases.
+  - Not changed, documented instead: a lease lasts for the whole `TenantDb` (hence the active
+    tenant ceiling), no per-tenant cap on shared pools, MySQL user variables, SQLite `ATTACH`,
+    and no lookup cache in resolvers.
 
 ---
 
@@ -1002,7 +1016,13 @@ report.succeeded(); report.failed(); report.skipped(); // per tenant, with durat
 | Central routes reachable from a tenant domain | `CentralOnlyLayer`. |
 | Connection config injectable through tenant data | `DatabaseLocation` with a closed set of fields. |
 | Reconnect storm after a deploy | Pool-build semaphore. |
-| A reused ID sees stale data | The resolver cache is invalidated on `Deleted`; the epoch pattern is reserved for cache/storage integrations. |
+| A reused ID sees stale data | Database and schema per tenant: `deprovision_on_delete` drops the storage. Row-level: deprovisioning deletes nothing, so the application must delete a tenant's rows before its id can be reused. |
+| A tenant named into a system or sentinel name (`public`, `mysql`, `tenantry_no_tenant`) | `object_name` rejects reserved names; schema mode refuses to start if `tenantry_no_tenant` exists (PostgreSQL) or has tables (MySQL). |
+| Session state carried to the next tenant on a shared connection | On release: PostgreSQL closes a connection still in a raw-SQL transaction and runs `DISCARD TEMP` and `pg_advisory_unlock_all()`; MySQL rolls back. MySQL user variables survive (documented). |
+| Views that read tenant tables as their owner | `rls::audit` reports views without `security_invoker` owned by an RLS-bypassing role, materialized views, and extra permissive policies. |
+| Non-canonical ids on numeric RLS columns (`7` vs `007`) | The policy admits only the canonical text of the value. |
+| A missing tenant database stalling a shared pool (MySQL) | The hook falls back to the empty database instead of failing (sqlx retries failing hooks until the timeout). |
+| Slow requests pinning every tenant pool | One deadline per lease; documented ceiling of `global / per_tenant` active tenants. |
 
 ### 9.2 Tenant authorization
 

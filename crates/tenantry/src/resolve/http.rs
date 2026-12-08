@@ -522,7 +522,10 @@ mod tests {
             }
         }
         let store = crate::InMemoryStore::<T>::new();
-        for central in [["app.example.com", "example.com"], ["example.com", "app.example.com"]] {
+        for central in [
+            ["app.example.com", "example.com"],
+            ["example.com", "app.example.com"],
+        ] {
             let resolver = SubdomainResolver::new(store.clone(), central);
             // A central domain is not the tenant `app`, whatever the order.
             assert_eq!(resolver.label("app.example.com"), None);

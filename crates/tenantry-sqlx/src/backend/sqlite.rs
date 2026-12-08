@@ -4,6 +4,10 @@
 //! setup has nothing to select a tenant with. Tenant files are opened with
 //! `create_if_missing(false)`, so a tenant that was never provisioned fails to connect instead of
 //! getting a new, empty database.
+//!
+//! Like the cross-schema caveat of schema per tenant, this stops code that *forgets* the tenant,
+//! not code that names another tenant on purpose: SQL run as one tenant can `ATTACH` another
+//! tenant's file by path. Don't run SQL built from user input.
 
 use std::collections::HashSet;
 use std::io;

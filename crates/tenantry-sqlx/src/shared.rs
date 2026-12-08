@@ -118,6 +118,15 @@ impl<DB: Backend> RowLevel<DB> {
 /// opened with raw SQL is closed; on MySQL an open transaction is rolled back. **MySQL user
 /// variables (`SET @x = ...`) survive**: MySQL can't clear them without reconnecting, so don't
 /// keep tenant data in them on a shared pool.
+///
+/// One pool serves every tenant, with no per-tenant cap: a tenant running many slow queries can
+/// hold all of its connections. Where tenants must not slow each other down, use a database per
+/// tenant.
+///
+/// On MySQL every checkout switches database, and MySQL binds prepared statements to the database
+/// they were prepared in, so a connection's statement cache is cleared each time and queries are
+/// prepared again on their first run in each checkout. On hot paths, a database per tenant (a pool
+/// per tenant, caches intact) is faster.
 pub struct SchemaPerTenant<DB: Backend> {
     pub(crate) shared: SharedPool<DB>,
     pub(crate) options: Arc<Options<DB>>,

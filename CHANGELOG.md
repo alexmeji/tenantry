@@ -98,6 +98,41 @@ First release, 0.1.0, prepared but not yet published.
 - `tenantry-axum`: `Db<DB = Postgres>` extracts the `TenantDb` of any engine.
 - `tenantry-test`: the harness runs on every engine (features `postgres`, `mysql`, `sqlite`).
 - Example `engines`: one axum app on MySQL (database and schema per tenant) and SQLite.
+
+### Security
+
+Fixes from an independent security and performance review:
+
+- Shared pools leave no session state to the next tenant: on PostgreSQL a connection still
+  inside a transaction opened with raw SQL is closed (a later `ROLLBACK` restored the previous
+  tenant's setting), and temporary tables and advisory locks are dropped; on MySQL an open
+  transaction is rolled back.
+- Reserved names (`public`, `mysql`, `postgres`, `template0/1`, `pg_*`, `tenantry_no_tenant`)
+  are refused for tenant databases and schemas. Schema per tenant on PostgreSQL refuses to start
+  if a `tenantry_no_tenant` schema exists.
+- `rls::audit` also reports views without `security_invoker` owned by a role that bypasses RLS,
+  materialized views, foreign tables, and permissive policies besides `tenantry_isolation`.
+- RLS policies on numeric and uuid columns admit only the canonical id (`7`, not `007`).
+- `TenantPoolsBuilder`'s `Debug` output no longer contains passwords.
+- `SubdomainResolver`: a central domain is never a tenant, and the longest central domain wins. A
+  `Host` that is an IP literal beside a domain in the request target is rejected as ambiguous.
+
+### Fixed
+
+- MySQL schema per tenant: a tenant whose database is missing no longer stalls the shared pool
+  for every tenant.
+- `Tenancy::create` completes or rolls back even if the caller is cancelled.
+- A cancelled `drop_database` no longer leaves the tenant refused with `Draining`.
+- `TenantPools`: one acquire timeout bounds a whole lease; waiters on a failing build fail
+  together instead of one timeout after another; evicting a pool no longer waits for connections
+  kept outside a lease.
+
+### Performance
+
+- Budget waiters wake when a lease ends instead of polling.
+- `TenantDb::begin` on shared pools skips setting the tenant twice, and shared pools skip the
+  ping before handing out a connection.
+- RLS policies compute the current tenant once per query instead of once per row.
 - Core: optional `serde` feature for `TenantId`; deserializing validates.
 - `docker-compose.yml` with PostgreSQL 17 and MySQL 8.4 for the integration tests, which CI
   runs.
