@@ -1,0 +1,49 @@
+[package]
+name = "tenantry-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the main workspace: fuzzing needs nightly.
+[workspace]
+members = ["."]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+http = "1"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+tenantry = { path = "../crates/tenantry", features = ["serde", "jwt-jsonwebtoken"] }
+tokio = { version = "1", features = ["rt"] }
+
+[[bin]]
+name = "tenant_id"
+path = "fuzz_targets/tenant_id.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host"
+path = "fuzz_targets/host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resolvers"
+path = "fuzz_targets/resolvers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jwt_claims"
+path = "fuzz_targets/jwt_claims.rs"
+test = false
+doc = false
+bench = false

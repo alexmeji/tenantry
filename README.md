@@ -284,6 +284,19 @@ cargo run -p tenantry-examples --bin isolation_tests
 cargo run -p tenantry-examples --bin engines -- mysql-schema
 ```
 
+A [scheduled workflow](.github/workflows/scheduled.yml) runs the database tests, coverage and
+fuzzing weekly. To run them yourself:
+
+```sh
+cargo llvm-cov --workspace --all-features --exclude tenantry-examples   # line coverage
+cargo bench -p tenantry                                                  # criterion benchmarks
+cd fuzz && cargo +nightly fuzz run host                                  # also tenant_id, resolvers, jwt_claims
+```
+
+The fuzz targets check properties, not only crashes: an accepted `TenantId` matches its
+grammar, a normalized host has no port or empty label, and a resolver only returns tenants that
+exist. A crash found by fuzzing becomes a regular test with the fix.
+
 ### Guidelines
 
 - **Every fix comes with a test that fails without it.** Isolation bugs pass silently, so a test

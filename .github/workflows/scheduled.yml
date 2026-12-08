@@ -1,0 +1,91 @@
+name: Scheduled
+
+# Slower checks, weekly and on demand. None is a required check: pull requests are gated on the
+# unit and SQLite tests (ci.yml).
+#
+# - The PostgreSQL and MySQL integration tests, against the servers in docker-compose.yml, so a
+#   regression only a real server shows still surfaces.
+# - Line coverage with every engine.
+# - Fuzzing of the parsers that read client input.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TENANTRY_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:55432/postgres
+  TENANTRY_TEST_MYSQL_URL: mysql://root:mysql@localhost:53306/mysql
+  # Fail instead of skipping when a server is unreachable.
+  TENANTRY_REQUIRE_DB: "1"
+
+jobs:
+  test:
+    name: test (PostgreSQL, MySQL, SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: docker compose up -d --wait
+      - run: cargo test --workspace --all-features
+      - name: Examples
+        run: |
+          for bin in core_only engines fleet isolation_tests jobs seaorm; do
+            cargo run -p tenantry-examples --bin "$bin"
+          done
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - run: docker compose up -d --wait
+      - run: cargo llvm-cov --workspace --all-features --exclude tenantry-examples --lcov --output-path lcov.info
+      - name: Summary
+        run: |
+          {
+            echo '## Line coverage'
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [tenant_id, host, resolvers, jwt_claims]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=300
+        working-directory: fuzz
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts
