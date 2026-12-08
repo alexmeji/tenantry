@@ -9,39 +9,15 @@ use bytes::Bytes;
 use http::request::Parts;
 use http::{Request, Response, StatusCode, header};
 use http_body::Body;
-use tenantry::resolve::{
-    Authorizer, DynAuthorizer, Resolution, ResolveError, TenantResolver, Trust,
-};
+use tenantry::resolve::gate::{Decision, Gate, GateBuilder, Rejection};
+use tenantry::resolve::{Authorizer, TenantResolver};
 use tenantry::{Tenancy, TenancyError, TenantStore};
 use tower_layer::Layer;
 use tower_service::Service;
 
 use crate::body::TenantBody;
 
-/// What the layer does with a request that no resolver identifies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum Mode {
-    /// Reject it with `404 Not Found`. The default: tenant routes fail closed.
-    #[default]
-    Required,
-    /// Pass it to the inner service without a tenant (routes shared by tenants and the central app).
-    /// The handler sees no tenant, and tenant lookups in it fail.
-    Optional,
-}
-
-/// A configuration error, reported when building a [`TenancyLayer`].
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ConfigError {
-    /// The resolver can pick the tenant from client input, and no [`Authorizer`] is set.
-    #[error(
-        "the resolver can select the tenant from client input (a header or a path), so an \
-         authorizer is required; set one with `.authorizer(...)`, or opt out explicitly with \
-         `.allow_untrusted_resolution()`"
-    )]
-    MissingAuthorizer,
-}
+pub use tenantry::resolve::gate::{ConfigError, Mode};
 
 /// A [`Layer`] that resolves the tenant of every request and runs the inner service as that
 /// tenant.
@@ -50,7 +26,7 @@ pub enum ConfigError {
 ///
 /// 1. resolves the tenant with the [`TenantResolver`];
 /// 2. runs the [`Authorizer`], if one is set (required when the resolver can return
-///    [`Trust::Untrusted`] results);
+///    [`Trust::Untrusted`](tenantry::resolve::Trust::Untrusted) results);
 /// 3. initializes tenancy (bootstrappers, events) and calls the inner service inside the tenant
 ///    scope, with the [`TenantContext`](tenantry::TenantContext) in the request extensions;
 /// 4. wraps the response body in a [`TenantBody`], so streaming bodies stay in the tenant scope.
@@ -90,9 +66,7 @@ pub struct TenancyLayer<S, R> {
 
 struct Shared<S, R> {
     tenancy: Tenancy<S>,
-    resolver: R,
-    authorizer: Option<Box<dyn DynAuthorizer<Parts>>>,
-    mode: Mode,
+    gate: Gate<R>,
 }
 
 impl<S, R> Clone for TenancyLayer<S, R> {
@@ -106,8 +80,7 @@ impl<S, R> Clone for TenancyLayer<S, R> {
 impl<S, R> fmt::Debug for TenancyLayer<S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenancyLayer")
-            .field("mode", &self.shared.mode)
-            .field("authorizer", &self.shared.authorizer.is_some())
+            .field("gate", &self.shared.gate)
             .finish_non_exhaustive()
     }
 }
@@ -121,7 +94,7 @@ where
     ///
     /// # Panics
     ///
-    /// If the resolver can return [`Trust::Untrusted`] results (a header or path resolver).
+    /// If the resolver can return [`Trust::Untrusted`](tenantry::resolve::Trust::Untrusted) results (a header or path resolver).
     /// Those need an authorizer: use [`builder`](Self::builder). This is checked once, at
     /// startup.
     pub fn new(tenancy: Tenancy<S>, resolver: R) -> Self {
@@ -135,10 +108,7 @@ where
     pub fn builder(tenancy: Tenancy<S>, resolver: R) -> TenancyLayerBuilder<S, R> {
         TenancyLayerBuilder {
             tenancy,
-            resolver,
-            authorizer: None,
-            mode: Mode::Required,
-            allow_untrusted: false,
+            gate: Gate::builder(resolver),
         }
     }
 }
@@ -146,18 +116,13 @@ where
 /// Builds a [`TenancyLayer`]. Created by [`TenancyLayer::builder`].
 pub struct TenancyLayerBuilder<S, R> {
     tenancy: Tenancy<S>,
-    resolver: R,
-    authorizer: Option<Box<dyn DynAuthorizer<Parts>>>,
-    mode: Mode,
-    allow_untrusted: bool,
+    gate: GateBuilder<R>,
 }
 
 impl<S, R> fmt::Debug for TenancyLayerBuilder<S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenancyLayerBuilder")
-            .field("mode", &self.mode)
-            .field("authorizer", &self.authorizer.is_some())
-            .field("allow_untrusted", &self.allow_untrusted)
+            .field("gate", &self.gate)
             .finish_non_exhaustive()
     }
 }
@@ -170,14 +135,14 @@ where
     /// Sets the authorizer. It runs for every resolved tenant, whatever the trust level.
     #[must_use]
     pub fn authorizer(mut self, authorizer: impl Authorizer<Parts>) -> Self {
-        self.authorizer = Some(Box::new(authorizer));
+        self.gate = self.gate.authorizer(authorizer);
         self
     }
 
     /// Lets requests without an identifiable tenant through ([`Mode::Optional`]).
     #[must_use]
     pub fn optional(mut self) -> Self {
-        self.mode = Mode::Optional;
+        self.gate = self.gate.optional();
         self
     }
 
@@ -188,7 +153,7 @@ where
     /// sets the header after authenticating the caller), or in development.
     #[must_use]
     pub fn allow_untrusted_resolution(mut self) -> Self {
-        self.allow_untrusted = true;
+        self.gate = self.gate.allow_untrusted_resolution();
         self
     }
 
@@ -196,22 +161,14 @@ where
     ///
     /// # Errors
     ///
-    /// [`ConfigError::MissingAuthorizer`] if the resolver can return [`Trust::Untrusted`]
+    /// [`ConfigError::MissingAuthorizer`] if the resolver can return [`Trust::Untrusted`](tenantry::resolve::Trust::Untrusted)
     /// results, no authorizer is set, and [`allow_untrusted_resolution`](Self::allow_untrusted_resolution)
     /// wasn't called.
     pub fn build(self) -> Result<TenancyLayer<S, R>, ConfigError> {
-        if self.resolver.trust() == Trust::Untrusted
-            && self.authorizer.is_none()
-            && !self.allow_untrusted
-        {
-            return Err(ConfigError::MissingAuthorizer);
-        }
         Ok(TenancyLayer {
             shared: Arc::new(Shared {
                 tenancy: self.tenancy,
-                resolver: self.resolver,
-                authorizer: self.authorizer,
-                mode: self.mode,
+                gate: self.gate.build()?,
             }),
         })
     }
@@ -294,43 +251,20 @@ where
     {
         let (parts, body) = req.into_parts();
 
-        let resolved = match self.resolver.resolve(&parts).await {
-            Ok(Resolution::Found(resolved)) => resolved,
-            Ok(Resolution::Skip) => {
-                return match self.mode {
-                    Mode::Required => {
-                        tracing::debug!("no tenant identified for a tenant-only route");
-                        outcome("not_found");
-                        Ok(not_found())
-                    }
-                    Mode::Optional => {
-                        outcome("no_tenant");
-                        let res = inner.call(Request::from_parts(parts, body)).await?;
-                        Ok(res.map(TenantBody::unscoped))
-                    }
-                };
+        let tenant = match self.gate.decide(&parts).await {
+            Decision::Tenant(tenant) => tenant,
+            Decision::NoTenant => {
+                outcome("no_tenant");
+                let res = inner.call(Request::from_parts(parts, body)).await?;
+                return Ok(res.map(TenantBody::unscoped));
             }
-            Err(err) => return Ok(resolve_rejection(&err)),
+            Decision::Reject(rejection) => return Ok(reject(rejection)),
         };
-
-        if let Some(authorizer) = &self.authorizer
-            && let Err(err) = authorizer
-                .authorize_dyn(&parts, &resolved.tenant, resolved.trust)
-                .await
-        {
-            tracing::debug!(
-                tenant = %tenantry::Tenant::id(&resolved.tenant),
-                error = &*err as &dyn std::error::Error,
-                "tenant access denied"
-            );
-            outcome("forbidden");
-            return Ok(not_found());
-        }
 
         let mut req = Request::from_parts(parts, body);
         let outcome = self
             .tenancy
-            .run(resolved.tenant, async move {
+            .run(tenant, async move {
                 // `run` installed the context; hand it to the handler through the extensions too,
                 // and keep it alive in the response body.
                 let ctx = tenantry::current().ok()?;
@@ -387,35 +321,17 @@ pub(crate) fn not_found<B>() -> Response<TenantBody<B>> {
     rejection(StatusCode::NOT_FOUND, "not found")
 }
 
-fn resolve_rejection<B>(err: &ResolveError) -> Response<TenantBody<B>> {
-    match err {
-        ResolveError::Credential(_) => {
-            outcome("unauthorized");
-            tracing::debug!(
-                error = err as &dyn std::error::Error,
-                "tenant credential rejected"
-            );
-            let mut res = rejection(StatusCode::UNAUTHORIZED, "unauthorized");
-            res.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                http::HeaderValue::from_static("Bearer"),
-            );
-            res
-        }
-        ResolveError::Store(_) => {
-            outcome("error");
-            tracing::error!(
-                error = err as &dyn std::error::Error,
-                "tenant resolution failed"
-            );
-            rejection(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-        }
-        _ => {
-            outcome("not_found");
-            tracing::debug!(error = err as &dyn std::error::Error, "tenant not resolved");
-            not_found()
-        }
+fn reject<B>(why: Rejection) -> Response<TenantBody<B>> {
+    outcome(why.outcome());
+    let status = StatusCode::from_u16(why.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut res = rejection(status, why.message());
+    if why.challenges_bearer() {
+        res.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            http::HeaderValue::from_static("Bearer"),
+        );
     }
+    res
 }
 
 fn init_rejection<B>(err: &TenancyError) -> Response<TenantBody<B>> {

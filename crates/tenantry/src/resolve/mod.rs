@@ -10,6 +10,8 @@
 //! in [`http`] (feature `http`).
 
 #[cfg(feature = "http")]
+pub mod gate;
+#[cfg(feature = "http")]
 pub mod http;
 #[cfg(feature = "jwt-jsonwebtoken")]
 pub mod jwt;
