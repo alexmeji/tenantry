@@ -176,6 +176,25 @@ impl Backend for MySql {
         })
     }
 
+    fn release(
+        conn: &mut MySqlConnection,
+        _mode: Mode,
+    ) -> BoxFuture<'_, std::result::Result<bool, sqlx::Error>> {
+        Box::pin(async move {
+            // Roll back a transaction left open with raw SQL (sqlx rolls back its own), then
+            // leave the tenant's database. `USE` isn't transactional on MySQL, so no rollback can
+            // bring the tenant back.
+            conn.clear_cached_statements().await?;
+            sqlx::raw_sql(AssertSqlSafe(format!(
+                "ROLLBACK; USE {}",
+                quote(NO_TENANT_DATABASE)
+            )))
+            .execute(&mut *conn)
+            .await?;
+            Ok(true)
+        })
+    }
+
     fn schema_setting(schema: &str, _extra_search_path: &[String]) -> String {
         schema.to_owned()
     }

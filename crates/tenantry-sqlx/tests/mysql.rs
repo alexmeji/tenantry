@@ -390,3 +390,61 @@ fn the_builder_does_not_print_credentials() {
     let printed = format!("{builder:?}");
     assert!(!printed.contains("SuperSecretMy"), "{printed}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_transaction_is_rolled_back_not_handed_on() {
+    let prefix = common::unique_prefix();
+    let Some(options) = options() else { return };
+    let admin = admin(&options).await;
+    let schemas = locked(&admin, async {
+        SchemaPerTenant::builder(options)
+            .schema_prefix(&prefix)
+            .max_connections(1)
+            .build()
+            .await
+            .unwrap()
+    })
+    .await;
+    let isolation = Isolation::from(schemas.clone());
+    let migrator = migrator().await;
+    for id in ["alpha", "beta"] {
+        isolation.provision(&hotel(id)).await.unwrap();
+        isolation.migrate(&hotel(id), &migrator).await.unwrap();
+    }
+    let tenancy = Tenancy::builder(InMemoryStore::with_tenants([hotel("alpha"), hotel("beta")]))
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(isolation.clone()))
+        .build();
+
+    tenancy
+        .run(hotel("alpha"), async {
+            let db = TenantDb::current().unwrap();
+            let mut conn = db.acquire().await.unwrap();
+            // A transaction sqlx doesn't track, abandoned before commit.
+            sqlx::raw_sql("BEGIN; INSERT INTO rooms (name) VALUES ('uncommitted')")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    // The next tenant's COMMIT must not commit it.
+    tenancy
+        .run(hotel("beta"), async {
+            let db = TenantDb::current().unwrap();
+            let mut conn = db.acquire().await.unwrap();
+            sqlx::raw_sql("COMMIT").execute(&mut *conn).await.unwrap();
+        })
+        .await
+        .unwrap();
+    assert!(
+        tenancy
+            .run(hotel("alpha"), rooms())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(tenancy);
+    schemas.pool().close().await;
+    drop_databases(&admin, &prefix).await;
+}

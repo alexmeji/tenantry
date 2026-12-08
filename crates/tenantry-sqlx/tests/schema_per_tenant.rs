@@ -225,3 +225,143 @@ async fn migrating_the_fleet_of_schemas() {
     schemas.pool().close().await;
     common::drop_databases(&admin, &database).await;
 }
+
+/// One connection, so every tenant reuses the previous tenant's session.
+type Session = (
+    sqlx::PgPool,
+    String,
+    sqlx::postgres::PgConnectOptions,
+    SchemaPerTenant,
+    Tenancy<InMemoryStore<Hotel>>,
+);
+
+async fn single_connection() -> Option<Session> {
+    let options = common::admin_options()?;
+    let admin = common::admin_pool(&options).await;
+    let database = format!("{}session", common::unique_prefix());
+    let options = common::scratch_database(&admin, &options, &database).await;
+    let schemas = SchemaPerTenant::builder(options.clone())
+        .schema_prefix("tenant_")
+        .max_connections(1)
+        .build()
+        .await
+        .unwrap();
+    let isolation = Isolation::from(schemas.clone());
+    let migrator = common::migrator().await;
+    for id in ["alpha", "beta"] {
+        isolation.provision(&hotel(id)).await.unwrap();
+        isolation.migrate(&hotel(id), &migrator).await.unwrap();
+    }
+    let tenancy = Tenancy::builder(InMemoryStore::with_tenants([hotel("alpha"), hotel("beta")]))
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(schemas.clone()))
+        .build();
+    tenancy
+        .run(hotel("alpha"), async {
+            let pool = TenantDb::current().unwrap().pool().await.unwrap();
+            sqlx::query("INSERT INTO rooms (name) VALUES ('secret-of-alpha')")
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    Some((admin, database, options, schemas, tenancy))
+}
+
+async fn beta_rooms_after_rollback() -> (String, Vec<String>) {
+    use sqlx::Connection as _;
+    let db = TenantDb::current().unwrap();
+    let mut conn = db.acquire().await.unwrap();
+    let tx = (*conn).begin().await.unwrap();
+    tx.rollback().await.unwrap();
+    let path: String = sqlx::query_scalar("SHOW search_path")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let rooms = sqlx::query_scalar("SELECT name FROM rooms")
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+    (path, rooms)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_left_open_with_raw_sql_does_not_reach_the_next_tenant() {
+    let Some((admin, database, _options, schemas, tenancy)) = single_connection().await else {
+        return;
+    };
+    tenancy
+        .run(hotel("alpha"), async {
+            let db = TenantDb::current().unwrap();
+            let mut conn = db.acquire().await.unwrap();
+            // A script that opens a transaction sqlx doesn't know about, then gives up.
+            sqlx::raw_sql("BEGIN; SELECT 1")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+    let (path, rooms) = tenancy
+        .run(hotel("beta"), beta_rooms_after_rollback())
+        .await
+        .unwrap();
+    assert!(path.contains("tenant_beta"), "{path}");
+    assert!(rooms.is_empty(), "{rooms:?}");
+
+    drop(tenancy);
+    schemas.pool().close().await;
+    common::drop_databases(&admin, &database).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn temporary_tables_and_advisory_locks_do_not_outlive_the_tenant() {
+    let Some((admin, database, options, schemas, tenancy)) = single_connection().await else {
+        return;
+    };
+    tenancy
+        .run(hotel("alpha"), async {
+            let pool = TenantDb::current().unwrap().pool().await.unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::raw_sql(
+                "CREATE TEMP TABLE report_scratch AS SELECT name FROM rooms; \
+                 SELECT pg_advisory_lock(4242)",
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+
+    tenancy
+        .run(hotel("beta"), async {
+            let pool = TenantDb::current().unwrap().pool().await.unwrap();
+            let leaked = sqlx::query_scalar::<_, String>("SELECT name FROM pg_temp.report_scratch")
+                .fetch_all(&pool)
+                .await;
+            assert!(
+                leaked.is_err(),
+                "beta read alpha's temporary table: {leaked:?}"
+            );
+        })
+        .await
+        .unwrap();
+    // The lock was released with the session state, so another session on the same database
+    // (advisory locks are per database) can take it.
+    {
+        use sqlx::Connection as _;
+        let mut other = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(4242)")
+            .fetch_one(&mut other)
+            .await
+            .unwrap();
+        assert!(free, "alpha's advisory lock outlived its session");
+        other.close().await.unwrap();
+    }
+
+    drop(tenancy);
+    schemas.pool().close().await;
+    common::drop_databases(&admin, &database).await;
+}

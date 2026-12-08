@@ -193,6 +193,14 @@ impl Backend for Sqlite {
         Box::pin(async { Ok(()) })
     }
 
+    fn release(
+        _conn: &mut SqliteConnection,
+        _mode: Mode,
+    ) -> BoxFuture<'_, std::result::Result<bool, sqlx::Error>> {
+        // Unreachable: no shared pool can be built for SQLite.
+        Box::pin(async { Ok(true) })
+    }
+
     fn schema_setting(_schema: &str, _extra_search_path: &[String]) {}
 
     fn row_level_setting(_tenant: &TenantId) -> Option<()> {

@@ -122,6 +122,15 @@ pub trait Backend: sqlx::Database + sealed::Sealed {
         local: bool,
     ) -> BoxFuture<'c, std::result::Result<(), sqlx::Error>>;
 
+    /// Readies a shared connection for the pool when it is released: no tenant, and no session
+    /// state a later tenant could read. `Ok(false)` means the connection can't be made clean and
+    /// must be closed.
+    #[doc(hidden)]
+    fn release(
+        conn: &mut Self::Connection,
+        mode: Mode,
+    ) -> BoxFuture<'_, std::result::Result<bool, sqlx::Error>>;
+
     /// The setting for a tenant's schema.
     #[doc(hidden)]
     fn schema_setting(schema: &str, extra_search_path: &[String]) -> Self::Setting;

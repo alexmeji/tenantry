@@ -112,6 +112,12 @@ impl<DB: Backend> RowLevel<DB> {
 /// What this does and doesn't protect against: it stops code that *forgets* the tenant from
 /// reaching tenant data. It doesn't stop code that names another schema explicitly
 /// (`other_tenant.bookings`), since all tenants share one database role.
+///
+/// When a connection goes back to the pool, its tenant is cleared and session state is dropped:
+/// on PostgreSQL temporary tables and advisory locks, and a connection still inside a transaction
+/// opened with raw SQL is closed; on MySQL an open transaction is rolled back. **MySQL user
+/// variables (`SET @x = ...`) survive**: MySQL can't clear them without reconnecting, so don't
+/// keep tenant data in them on a shared pool.
 pub struct SchemaPerTenant<DB: Backend> {
     pub(crate) shared: SharedPool<DB>,
     pub(crate) options: Arc<Options<DB>>,
@@ -259,9 +265,15 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
             })
             .after_release(move |conn, _| {
                 Box::pin(async move {
-                    // Keep the connection only if the reset worked; otherwise sqlx closes it.
-                    match DB::apply(conn, mode, None, false).await {
-                        Ok(()) => Ok(true),
+                    // Keep the connection only if it is clean again; otherwise sqlx closes it.
+                    match DB::release(conn, mode).await {
+                        Ok(true) => Ok(true),
+                        Ok(false) => {
+                            tracing::warn!(
+                                "a tenant connection came back inside a transaction; closing it"
+                            );
+                            Ok(false)
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 error = &err as &dyn std::error::Error,

@@ -21,6 +21,20 @@ pub const RESET_ROW_LEVEL: &str = "SELECT set_config('tenantry.tenant_id', '', f
 /// Clears the tenant of a schema-mode connection. Run whenever a connection goes back to a pool.
 pub const RESET_SCHEMA: &str = "SELECT set_config('search_path', 'tenantry_no_tenant', false)";
 
+/// Clears the tenant of a row-level connection being released, and returns whether it is still
+/// inside a transaction (one opened with raw SQL, which the driver doesn't track).
+pub const RELEASE_ROW_LEVEL: &str =
+    "SELECT now() <> statement_timestamp() FROM set_config('tenantry.tenant_id', '', false)";
+
+/// Clears the tenant of a schema-mode connection being released, and returns whether it is still
+/// inside a transaction.
+pub const RELEASE_SCHEMA: &str = "SELECT now() <> statement_timestamp() \
+     FROM set_config('search_path', 'tenantry_no_tenant', false)";
+
+/// Drops session state a tenant may leave on a shared connection: temporary tables and session
+/// advisory locks. Not `DISCARD ALL`, which would also drop the driver's prepared statements.
+pub const DISCARD_SESSION_STATE: &str = "DISCARD TEMP; SELECT pg_advisory_unlock_all()";
+
 /// Whether a database named `$1` exists.
 pub const DATABASE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)";
 

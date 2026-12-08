@@ -160,6 +160,33 @@ impl Backend for Postgres {
         })
     }
 
+    fn release(
+        conn: &mut PgConnection,
+        mode: Mode,
+    ) -> BoxFuture<'_, std::result::Result<bool, sqlx::Error>> {
+        Box::pin(async move {
+            // A transaction opened with raw SQL (`BEGIN` in a script) is invisible to sqlx, so it
+            // is still open here. The reset below would run inside it, and the next tenant's
+            // `ROLLBACK` would undo the reset and restore this tenant's setting. Such a
+            // connection can't be made clean: close it. Inside a transaction `now()` is fixed at
+            // its start, so it differs from the statement's own timestamp.
+            let reset = match mode {
+                Mode::RowLevel => sql::RELEASE_ROW_LEVEL,
+                Mode::Schema => sql::RELEASE_SCHEMA,
+            };
+            let in_transaction: bool = sqlx::query_scalar(reset).fetch_one(&mut *conn).await?;
+            if in_transaction {
+                return Ok(false);
+            }
+            // Session state the tenant left behind: temporary tables (`pg_temp` comes first in
+            // every `search_path` and has no row-level security) and session advisory locks.
+            sqlx::raw_sql(sql::DISCARD_SESSION_STATE)
+                .execute(&mut *conn)
+                .await?;
+            Ok(true)
+        })
+    }
+
     fn schema_setting(schema: &str, extra_search_path: &[String]) -> TenantSetting {
         TenantSetting::search_path(schema, extra_search_path)
     }
