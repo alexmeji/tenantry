@@ -18,6 +18,8 @@ use tenantry::TenantId;
 
 use crate::error::Result;
 
+#[cfg(feature = "mysql")]
+pub(crate) mod mysql;
 #[cfg(feature = "postgres")]
 pub(crate) mod postgres;
 

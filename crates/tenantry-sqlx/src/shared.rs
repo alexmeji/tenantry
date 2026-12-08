@@ -169,6 +169,7 @@ pub struct SharedPoolBuilder<DB: Backend, M> {
     max_connections: u32,
     acquire_timeout: Duration,
     idle_timeout: Option<Duration>,
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) allow_rls_bypass: bool,
     pub(crate) transactions_only: bool,
     pub(crate) prefix: String,

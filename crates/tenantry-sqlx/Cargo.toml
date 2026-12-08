@@ -14,6 +14,8 @@ categories.workspace = true
 default = ["postgres", "store"]
 ## PostgreSQL: database per tenant, schema per tenant, row-level.
 postgres = ["dep:tenantry-postgres", "sqlx/postgres"]
+## MySQL: database per tenant, schema per tenant.
+mysql = ["sqlx/mysql"]
 ## `PgTenantStore`: tenants stored as JSON in the central PostgreSQL database.
 store = ["postgres", "dep:serde", "sqlx/json", "tenantry/serde"]
 
@@ -36,3 +38,23 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "database_per_tenant"
+required-features = ["postgres"]
+
+[[test]]
+name = "schema_per_tenant"
+required-features = ["postgres"]
+
+[[test]]
+name = "row_level"
+required-features = ["postgres"]
+
+[[test]]
+name = "store"
+required-features = ["store"]
+
+[[test]]
+name = "mysql"
+required-features = ["mysql"]

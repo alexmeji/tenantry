@@ -1,4 +1,4 @@
-//! Shared helpers for the PostgreSQL integration tests.
+//! Shared helpers for the integration tests.
 //!
 //! The tests need `TENANTRY_TEST_DATABASE_URL` (a superuser URL, see `docker-compose.yml`). Without
 //! it they are skipped, unless `TENANTRY_REQUIRE_DB=1` (set in CI), where a missing database is a
@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "postgres")]
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
+#[cfg(feature = "postgres")]
 use sqlx::postgres::PgConnectOptions;
 use tenantry::{Tenant, TenantId};
 use tenantry_sqlx::TenantWithDatabase;
@@ -38,6 +40,7 @@ pub fn hotel(id: &str) -> Hotel {
     }
 }
 
+#[cfg(feature = "postgres")]
 /// The admin connection options, or `None` to skip the test.
 pub fn admin_options() -> Option<PgConnectOptions> {
     match std::env::var("TENANTRY_TEST_DATABASE_URL") {
@@ -67,6 +70,7 @@ pub fn unique_prefix() -> String {
     format!("tt{:x}{n}_", (nanos ^ std::process::id()) & 0xff_ffff)
 }
 
+#[cfg(feature = "postgres")]
 pub async fn admin_pool(options: &PgConnectOptions) -> PgPool {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
@@ -93,6 +97,7 @@ pub async fn broken_migrator() -> Migrator {
     .unwrap()
 }
 
+#[cfg(feature = "postgres")]
 /// Creates a scratch database and returns options pointing at it.
 pub async fn scratch_database(
     admin: &PgPool,
@@ -106,6 +111,7 @@ pub async fn scratch_database(
     options.clone().database(name)
 }
 
+#[cfg(feature = "postgres")]
 /// Drops every database whose name starts with `prefix`.
 pub async fn drop_databases(admin: &PgPool, prefix: &str) {
     let names: Vec<String> =
@@ -124,6 +130,7 @@ pub async fn drop_databases(admin: &PgPool, prefix: &str) {
     }
 }
 
+#[cfg(feature = "postgres")]
 pub async fn database_exists(admin: &PgPool, name: &str) -> bool {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
         .bind(name)
@@ -132,6 +139,7 @@ pub async fn database_exists(admin: &PgPool, name: &str) -> bool {
         .unwrap()
 }
 
+#[cfg(feature = "postgres")]
 /// Server connections open to databases starting with `prefix`.
 pub async fn open_connections(admin: &PgPool, prefix: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE starts_with(datname, $1)")

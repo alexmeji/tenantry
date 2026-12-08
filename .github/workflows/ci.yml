@@ -35,7 +35,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
-    name: test (ubuntu, PostgreSQL)
+    name: test (ubuntu, PostgreSQL, MySQL)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -49,9 +49,21 @@ jobs:
           --health-interval 2s
           --health-timeout 3s
           --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: mysql
+        ports:
+          - 53306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pmysql"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 60
     env:
       TENANTRY_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:55432/postgres
-      # A missing database fails the run instead of skipping the PostgreSQL tests.
+      TENANTRY_TEST_MYSQL_URL: mysql://root:mysql@localhost:53306/mysql
+      # A missing database fails the run instead of skipping the database tests.
       TENANTRY_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v5
@@ -62,6 +74,8 @@ jobs:
         run: cargo check -p tenantry --no-default-features
       - name: tenantry-sqlx without default features
         run: cargo check -p tenantry-sqlx --no-default-features
+      - name: tenantry-sqlx with MySQL only
+        run: cargo clippy -p tenantry-sqlx --no-default-features --features mysql --all-targets -- -D warnings
       - name: tenantry-postgres without default features
         run: cargo check -p tenantry-postgres --no-default-features
       - name: tenantry-axum without default features

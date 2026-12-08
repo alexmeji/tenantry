@@ -1,7 +1,11 @@
-# PostgreSQL for the integration tests:
+# Databases for the integration tests:
 #
 #   docker compose up -d --wait
-#   TENANTRY_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:55432/postgres cargo test
+#   TENANTRY_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:55432/postgres \
+#   TENANTRY_TEST_MYSQL_URL=mysql://root:mysql@localhost:53306/mysql \
+#   cargo test --all-features
+#
+# SQLite tests need no server.
 services:
   postgres:
     image: postgres:17-alpine
@@ -15,3 +19,16 @@ services:
       interval: 1s
       timeout: 3s
       retries: 30
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: mysql
+    ports:
+      - "53306:3306"
+    command: ["mysqld", "--max-connections=300"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pmysql"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
