@@ -15,7 +15,7 @@ use tokio::sync::OnceCell;
 use crate::backend::{Backend, Mode};
 use crate::error::{Error, Result};
 use crate::pools::{PoolLease, TenantPools};
-use crate::shared::{RowLevel, SchemaPerTenant, SharedPool};
+use crate::shared::{RowLevel, SchemaPerTenant, SharedPool, TenantPermit};
 
 /// How tenants' data is kept apart.
 ///
@@ -304,6 +304,7 @@ impl<DB: Backend> TenantDb<DB> {
                 Ok(TenantConnection {
                     conn: lease.pool().acquire().await?,
                     _lease: Some(lease.clone()),
+                    _permit: None,
                 })
             }
             Target::Shared {
@@ -315,14 +316,27 @@ impl<DB: Backend> TenantDb<DB> {
                 if shared.transactions_only {
                     return Err(Error::TransactionRequired);
                 }
+                let permit = self.tenant_permit(shared).await?;
                 let mut conn = shared.pool.acquire().await?;
                 // Inside this tenant's scope the pool's hooks already applied the setting. In
                 // manual mode (no scope, or another tenant's), apply it explicitly.
                 if ambient_setting::<DB>(shared.id).as_ref() != Some(setting) {
                     DB::apply(&mut conn, *mode, Some(setting), false).await?;
                 }
-                Ok(TenantConnection { conn, _lease: None })
+                Ok(TenantConnection {
+                    conn,
+                    _lease: None,
+                    _permit: permit,
+                })
             }
+        }
+    }
+
+    /// One of this tenant's connection slots, if the shared pool limits them.
+    async fn tenant_permit(&self, shared: &SharedPool<DB>) -> Result<Option<TenantPermit>> {
+        match &shared.per_tenant {
+            Some(limits) => limits.acquire(&self.inner.tenant).await.map(Some),
+            None => Ok(None),
         }
     }
 
@@ -341,6 +355,7 @@ impl<DB: Backend> TenantDb<DB> {
                 Ok(TenantTransaction {
                     tx: lease.pool().begin().await?,
                     _lease: Some(lease.clone()),
+                    _permit: None,
                 })
             }
             Target::Shared {
@@ -349,6 +364,7 @@ impl<DB: Backend> TenantDb<DB> {
                 setting,
                 ..
             } => {
+                let permit = self.tenant_permit(shared).await?;
                 let mut tx = shared.pool.begin().await?;
                 // In this tenant's own scope the pool's hook already put the connection in the
                 // tenant for the session; setting it again for the transaction would be a
@@ -359,7 +375,11 @@ impl<DB: Backend> TenantDb<DB> {
                 {
                     DB::apply(&mut tx, *mode, Some(setting), true).await?;
                 }
-                Ok(TenantTransaction { tx, _lease: None })
+                Ok(TenantTransaction {
+                    tx,
+                    _lease: None,
+                    _permit: permit,
+                })
             }
         }
     }
@@ -434,6 +454,8 @@ impl<DB: Backend> fmt::Debug for TenantDb<DB> {
 pub struct TenantConnection<DB: Backend> {
     conn: PoolConnection<DB>,
     _lease: Option<PoolLease<DB>>,
+    // Declared after `conn`: the slot frees once the connection is back.
+    _permit: Option<TenantPermit>,
 }
 
 impl<DB: Backend> Deref for TenantConnection<DB> {
@@ -461,6 +483,8 @@ impl<DB: Backend> fmt::Debug for TenantConnection<DB> {
 pub struct TenantTransaction<DB: Backend> {
     tx: Transaction<'static, DB>,
     _lease: Option<PoolLease<DB>>,
+    // Declared after `tx`: the slot frees once the connection is back.
+    _permit: Option<TenantPermit>,
 }
 
 impl<DB: Backend> TenantTransaction<DB> {

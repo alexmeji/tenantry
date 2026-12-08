@@ -15,6 +15,12 @@ pub enum Error {
     #[error("connection budget exhausted: every tenant pool is in use")]
     Exhausted,
 
+    /// The tenant already held its maximum number of connections on a shared pool
+    /// (`max_connections_per_tenant`) for the whole acquire timeout. Back-pressure on one tenant,
+    /// so the others keep their share of the pool.
+    #[error("the tenant is using all the connections it may hold")]
+    TenantBusy,
+
     /// A database, schema, file or prefix name is not safe to use.
     #[error(transparent)]
     InvalidName(#[from] tenantry::database::InvalidName),

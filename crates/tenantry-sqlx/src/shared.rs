@@ -23,17 +23,21 @@
 // With SQLite alone nothing builds a shared pool.
 #![cfg_attr(not(any(feature = "postgres", feature = "mysql")), allow(dead_code))]
 
+use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sqlx::Pool;
 use sqlx::pool::PoolOptions;
 
+use tenantry::TenantId;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use crate::backend::{Backend, Mode, Options};
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// A pool shared by all tenants, with the hooks described in the module docs.
 pub(crate) struct SharedPool<DB: Backend> {
@@ -42,6 +46,7 @@ pub(crate) struct SharedPool<DB: Backend> {
     /// `TenantDb` that belongs to it.
     pub(crate) id: u64,
     pub(crate) transactions_only: bool,
+    pub(crate) per_tenant: Option<Arc<TenantLimits>>,
 }
 
 impl<DB: Backend> Clone for SharedPool<DB> {
@@ -50,6 +55,64 @@ impl<DB: Backend> Clone for SharedPool<DB> {
             pool: self.pool.clone(),
             id: self.id,
             transactions_only: self.transactions_only,
+            per_tenant: self.per_tenant.clone(),
+        }
+    }
+}
+
+/// The per-tenant connection cap of a shared pool: one semaphore per tenant holding connections,
+/// removed again when the tenant holds none.
+pub(crate) struct TenantLimits {
+    max: u32,
+    timeout: Duration,
+    tenants: Mutex<HashMap<TenantId, Arc<Semaphore>>>,
+}
+
+impl TenantLimits {
+    fn tenants(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, Arc<Semaphore>>> {
+        // Single map operations only: a poisoned lock holds consistent data.
+        self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for one of `tenant`'s connection slots, up to the pool's acquire timeout.
+    pub(crate) async fn acquire(self: &Arc<Self>, tenant: &TenantId) -> Result<TenantPermit> {
+        let semaphore = Arc::clone(
+            self.tenants()
+                .entry(tenant.clone())
+                .or_insert_with(|| Arc::new(Semaphore::new(self.max as usize))),
+        );
+        let mut slot = TenantPermit {
+            permit: None,
+            semaphore: Arc::clone(&semaphore),
+            limits: Arc::clone(self),
+            tenant: tenant.clone(),
+        };
+        let permit = tokio::time::timeout(self.timeout, semaphore.acquire_owned())
+            .await
+            .map_err(|_| Error::TenantBusy)?
+            .map_err(|_| Error::TenantBusy)?;
+        slot.permit = Some(permit);
+        Ok(slot)
+    }
+}
+
+/// One connection slot of a tenant. Dropping it frees the slot, and forgets the tenant's
+/// semaphore when nobody else uses it.
+pub(crate) struct TenantPermit {
+    permit: Option<OwnedSemaphorePermit>,
+    semaphore: Arc<Semaphore>,
+    limits: Arc<TenantLimits>,
+    tenant: TenantId,
+}
+
+impl Drop for TenantPermit {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        let mut tenants = self.limits.tenants();
+        // Under the map lock nobody can take a new reference, so two references (the map's and
+        // ours) means no one else holds or waits for a slot.
+        if Arc::strong_count(&self.semaphore) == 2 {
+            tenants.remove(&self.tenant);
         }
     }
 }
@@ -190,6 +253,7 @@ pub struct SharedPoolBuilder<DB: Backend, M> {
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) allow_rls_bypass: bool,
     pub(crate) transactions_only: bool,
+    per_tenant: Option<u32>,
     pub(crate) prefix: String,
     pub(crate) extra_search_path: Vec<String>,
     _mode: PhantomData<M>,
@@ -213,6 +277,7 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
             idle_timeout: Some(Duration::from_secs(600)),
             allow_rls_bypass: false,
             transactions_only: false,
+            per_tenant: None,
             prefix: String::from("tenant_"),
             extra_search_path: Vec::new(),
             _mode: PhantomData,
@@ -223,6 +288,27 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
     #[must_use]
     pub fn max_connections(mut self, max: u32) -> Self {
         self.max_connections = max;
+        self
+    }
+
+    /// The most connections one tenant may hold at a time through [`TenantDb`](crate::TenantDb)'s
+    /// `acquire` and `begin` (default: no limit).
+    ///
+    /// Without it, one tenant running many slow queries can hold every connection of the shared
+    /// pool. With it, that tenant waits for its own connections, up to the acquire timeout and
+    /// then with [`Error::TenantBusy`](crate::Error::TenantBusy), while the others keep theirs.
+    /// For example, 10 connections with at most 4 per tenant.
+    ///
+    /// Connections used through the bare pool ([`TenantDb::pool`](crate::TenantDb::pool), as ORMs
+    /// do) aren't counted. Prefer `acquire` and `begin` where the limit matters.
+    ///
+    /// # Panics
+    ///
+    /// If `max` is 0.
+    #[must_use]
+    pub fn max_connections_per_tenant(mut self, max: u32) -> Self {
+        assert!(max > 0, "max_connections_per_tenant must be at least 1");
+        self.per_tenant = Some(max);
         self
     }
 
@@ -304,6 +390,13 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
             pool,
             id,
             transactions_only: self.transactions_only,
+            per_tenant: self.per_tenant.map(|max| {
+                Arc::new(TenantLimits {
+                    max,
+                    timeout: self.acquire_timeout,
+                    tenants: Mutex::new(HashMap::new()),
+                })
+            }),
         })
     }
 }
@@ -329,5 +422,33 @@ impl<DB: Backend> SharedPoolBuilder<DB, SchemaMarker> {
             prefix: self.prefix,
             extra_search_path: self.extra_search_path,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_tenant_is_forgotten_once_it_holds_no_connection() {
+        let limits = Arc::new(TenantLimits {
+            max: 2,
+            timeout: Duration::from_millis(50),
+            tenants: Mutex::new(HashMap::new()),
+        });
+        let alpha = TenantId::new("alpha").unwrap();
+        let a = limits.acquire(&alpha).await.unwrap();
+        let b = limits.acquire(&alpha).await.unwrap();
+        assert!(matches!(
+            limits.acquire(&alpha).await,
+            Err(Error::TenantBusy)
+        ));
+        // A timed-out waiter doesn't leave the tenant behind either.
+        drop(a);
+        assert_eq!(limits.tenants().len(), 1);
+        drop(b);
+        assert!(limits.tenants().is_empty());
     }
 }

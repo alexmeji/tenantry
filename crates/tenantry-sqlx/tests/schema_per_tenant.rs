@@ -452,3 +452,46 @@ async fn clean_connections_are_reused_not_reopened() {
     schemas.pool().close().await;
     common::drop_databases(&admin, &database).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_busy_tenant_cannot_take_every_connection() {
+    let Some(options) = common::admin_options() else {
+        return;
+    };
+    let admin = common::admin_pool(&options).await;
+    let database = format!("{}cap", common::unique_prefix());
+    let options = common::scratch_database(&admin, &options, &database).await;
+    let schemas = SchemaPerTenant::builder(options)
+        .max_connections(3)
+        .max_connections_per_tenant(2)
+        .acquire_timeout(std::time::Duration::from_millis(300))
+        .build()
+        .await
+        .unwrap();
+    let isolation = Isolation::from(schemas.clone());
+    for id in ["alpha", "beta"] {
+        isolation.provision(&hotel(id)).await.unwrap();
+    }
+    let alpha = isolation.tenant_db(&hotel("alpha")).unwrap();
+    let beta = isolation.tenant_db(&hotel("beta")).unwrap();
+
+    // Alpha takes its two connections, then a third waits and gives up with TenantBusy.
+    let first = alpha.acquire().await.unwrap();
+    let second = alpha.begin().await.unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(alpha.acquire().await, Err(Error::TenantBusy)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // Beta still gets the pool's remaining connection.
+    let mut conn = beta.acquire().await.unwrap();
+    sqlx::query("SELECT 1").execute(&mut *conn).await.unwrap();
+    drop(conn);
+
+    // A slot freed by alpha is alpha's again.
+    drop(first);
+    let third = alpha.acquire().await.unwrap();
+    drop((second, third));
+
+    schemas.pool().close().await;
+    common::drop_databases(&admin, &database).await;
+}
