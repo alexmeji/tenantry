@@ -63,7 +63,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join_all;
 use tenantry::{InMemoryStore, Tenancy, TenancyBuilder, Tenant, TenantId};
-use tenantry_sqlx::{Isolation, MigratorRef, SqlxBootstrapper, TenantDb, TenantWithDatabase};
+use tenantry_sqlx::generic::{Isolation, SqlxBootstrapper, TenantDb};
+use tenantry_sqlx::{Backend, MigratorRef, TenantWithDatabase};
 
 /// The tenant type the harness creates when you don't supply your own: just an id.
 #[derive(Debug, Clone)]
@@ -84,15 +85,15 @@ type Configure<T> =
 
 /// Configures an [`IsolationHarness`]. Created by [`IsolationHarness::builder`].
 #[must_use = "call `build` to create the harness"]
-pub struct HarnessBuilder<T> {
-    isolation: Isolation,
+pub struct HarnessBuilder<T, DB: Backend> {
+    isolation: Isolation<DB>,
     tenants: usize,
     migrator: Option<MigratorRef>,
     make: Arc<dyn Fn(TenantId) -> T + Send + Sync>,
     configure: Option<Configure<T>>,
 }
 
-impl<T> fmt::Debug for HarnessBuilder<T> {
+impl<T, DB: Backend> fmt::Debug for HarnessBuilder<T, DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HarnessBuilder")
             .field("isolation", &self.isolation)
@@ -101,7 +102,7 @@ impl<T> fmt::Debug for HarnessBuilder<T> {
     }
 }
 
-impl<T: Tenant + TenantWithDatabase + Clone> HarnessBuilder<T> {
+impl<T: Tenant + TenantWithDatabase + Clone, DB: Backend> HarnessBuilder<T, DB> {
     /// How many tenants to create (default 3, at least 2).
     pub fn tenants(mut self, n: usize) -> Self {
         self.tenants = n.max(2);
@@ -124,7 +125,7 @@ impl<T: Tenant + TenantWithDatabase + Clone> HarnessBuilder<T> {
     pub fn tenant_type<U>(
         self,
         make: impl Fn(TenantId) -> U + Send + Sync + 'static,
-    ) -> HarnessBuilder<U> {
+    ) -> HarnessBuilder<U, DB> {
         HarnessBuilder {
             isolation: self.isolation,
             tenants: self.tenants,
@@ -152,7 +153,7 @@ impl<T: Tenant + TenantWithDatabase + Clone> HarnessBuilder<T> {
     ///
     /// If provisioning or migrating a tenant fails. Tenants created before the failure are
     /// removed again.
-    pub async fn build(self) -> tenantry_sqlx::Result<IsolationHarness<T>> {
+    pub async fn build(self) -> tenantry_sqlx::Result<IsolationHarness<T, DB>> {
         let run = unique_run_id();
         let tenants: Vec<T> = (0..self.tenants)
             .map(|i| {
@@ -182,7 +183,7 @@ impl<T: Tenant + TenantWithDatabase + Clone> HarnessBuilder<T> {
         }
 
         let mut builder = Tenancy::builder(InMemoryStore::with_tenants(tenants.clone()))
-            .bootstrapper(SqlxBootstrapper::<T>::new(self.isolation.clone()));
+            .bootstrapper(SqlxBootstrapper::<T, DB>::new(self.isolation.clone()));
         if let Some(configure) = self.configure {
             builder = configure(builder);
         }
@@ -197,13 +198,13 @@ impl<T: Tenant + TenantWithDatabase + Clone> HarnessBuilder<T> {
 /// Runs code as several tenants and checks that their data stays apart.
 ///
 /// See the [crate documentation](crate) for an example.
-pub struct IsolationHarness<T = TestTenant> {
+pub struct IsolationHarness<T, DB: Backend> {
     tenancy: Tenancy<InMemoryStore<T>>,
-    isolation: Isolation,
+    isolation: Isolation<DB>,
     tenants: Vec<T>,
 }
 
-impl<T> fmt::Debug for IsolationHarness<T> {
+impl<T, DB: Backend> fmt::Debug for IsolationHarness<T, DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IsolationHarness")
             .field("isolation", &self.isolation)
@@ -212,9 +213,10 @@ impl<T> fmt::Debug for IsolationHarness<T> {
     }
 }
 
-impl IsolationHarness<TestTenant> {
-    /// Starts configuring a harness on `isolation`, with [`TestTenant`] tenants.
-    pub fn builder(isolation: impl Into<Isolation>) -> HarnessBuilder<TestTenant> {
+impl<DB: Backend> IsolationHarness<TestTenant, DB> {
+    /// Starts configuring a harness on `isolation`, with [`TestTenant`] tenants. The engine is
+    /// the isolation's: PostgreSQL, MySQL or SQLite.
+    pub fn builder(isolation: impl Into<Isolation<DB>>) -> HarnessBuilder<TestTenant, DB> {
         HarnessBuilder {
             isolation: isolation.into(),
             tenants: 3,
@@ -225,7 +227,7 @@ impl IsolationHarness<TestTenant> {
     }
 }
 
-impl<T: Tenant + TenantWithDatabase + Clone> IsolationHarness<T> {
+impl<T: Tenant + TenantWithDatabase + Clone, DB: Backend> IsolationHarness<T, DB> {
     /// The tenants the harness created.
     pub fn tenants(&self) -> &[T] {
         &self.tenants
@@ -374,7 +376,7 @@ impl<T: Tenant + TenantWithDatabase + Clone> IsolationHarness<T> {
         let mut expected = Vec::with_capacity(self.tenants.len());
         for n in 0..self.tenants.len() {
             let print = self
-                .run_as(n, fingerprint())
+                .run_as(n, fingerprint::<DB>())
                 .await
                 .unwrap_or_else(|err| panic!("{err}"));
             expected.push(print);
@@ -393,8 +395,10 @@ impl<T: Tenant + TenantWithDatabase + Clone> IsolationHarness<T> {
         let escaped = match self.isolation {
             Isolation::Database(_) => None,
             _ => {
-                self.run_as(0, async { TenantDb::current().ok()?.pool().await.ok() })
-                    .await
+                self.run_as(0, async {
+                    TenantDb::<DB>::current().ok()?.pool().await.ok()
+                })
+                .await
             }
         };
         let ids: Arc<Vec<TenantId>> =
@@ -416,7 +420,7 @@ impl<T: Tenant + TenantWithDatabase + Clone> IsolationHarness<T> {
                     let id = tenant.id().clone();
                     tenancy
                         .run(tenant, async move {
-                            check(&id, &expected, "before `f`").await?;
+                            check::<DB>(&id, &expected, "before `f`").await?;
                             // Interleave with the other tasks.
                             if round % 2 == 0 {
                                 tokio::task::yield_now().await;
@@ -424,10 +428,10 @@ impl<T: Tenant + TenantWithDatabase + Clone> IsolationHarness<T> {
                             f(id.clone())
                                 .await
                                 .map_err(|err| format!("`f` failed as tenant `{id}`: {err}"))?;
-                            check(&id, &expected, "after `f`").await?;
+                            check::<DB>(&id, &expected, "after `f`").await?;
                             let (child_id, child_expected) = (id.clone(), expected.clone());
                             tenantry::spawn(async move {
-                                check(&child_id, &child_expected, "in a spawned task").await
+                                check::<DB>(&child_id, &child_expected, "in a spawned task").await
                             })
                             .await
                             .map_err(|err| format!("a spawned task of `{id}` failed: {err}"))?
@@ -475,7 +479,7 @@ impl<T: Tenant + TenantWithDatabase + Clone> IsolationHarness<T> {
 }
 
 /// The current task must be `id`, on connections that look like `expected`.
-async fn check(id: &TenantId, expected: &str, when: &str) -> Result<(), String> {
+async fn check<DB: Backend>(id: &TenantId, expected: &str, when: &str) -> Result<(), String> {
     let current =
         tenantry::current().map_err(|err| format!("{when}, `{id}` lost its tenant: {err}"))?;
     if current.id() != id {
@@ -484,7 +488,7 @@ async fn check(id: &TenantId, expected: &str, when: &str) -> Result<(), String> 
             current.id()
         ));
     }
-    let print = fingerprint().await?;
+    let print = fingerprint::<DB>().await?;
     if print != expected {
         return Err(format!(
             "ISOLATION LEAK: {when}, a task of `{id}` got a connection bound to {print} \
@@ -495,9 +499,12 @@ async fn check(id: &TenantId, expected: &str, when: &str) -> Result<(), String> 
 }
 
 /// Outside any tenant scope, a shared pool must hand out connections bound to no tenant.
-async fn check_tenantless(pool: &sqlx::PgPool, ids: &[TenantId]) -> Result<(), String> {
-    let print: String = sqlx::query_scalar(FINGERPRINT)
-        .fetch_one(pool)
+async fn check_tenantless<DB: Backend>(
+    pool: &sqlx::Pool<DB>,
+    ids: &[TenantId],
+) -> Result<(), String> {
+    let mut conn = pool.acquire().await.map_err(|err| err.to_string())?;
+    let print = DB::fingerprint(&mut conn)
         .await
         .map_err(|err| err.to_string())?;
     match ids.iter().find(|id| print.contains(id.as_str())) {
@@ -508,26 +515,21 @@ async fn check_tenantless(pool: &sqlx::PgPool, ids: &[TenantId]) -> Result<(), S
     }
 }
 
-/// The query that shows what a connection is bound to: database, `search_path`, row-level setting.
-const FINGERPRINT: &str = "SELECT current_database() || ' search_path=' \
-                           || current_setting('search_path') || ' tenant_id=' \
-                           || coalesce(current_setting('tenantry.tenant_id', true), '')";
-
-/// What a connection is bound to: its database, `search_path` and row-level setting. Checked
-/// through a transaction and, where allowed, through the bare pool too; both must agree.
-async fn fingerprint() -> Result<String, String> {
-    let db = TenantDb::current().map_err(|err| format!("no TenantDb: {err}"))?;
+/// What a connection is bound to: its database and, on PostgreSQL, its `search_path` and
+/// row-level setting. Checked through a transaction and, where allowed, through the bare pool
+/// too; both must agree.
+async fn fingerprint<DB: Backend>() -> Result<String, String> {
+    let db = TenantDb::<DB>::current().map_err(|err| format!("no TenantDb: {err}"))?;
     let mut tx = db.begin().await.map_err(|err| err.to_string())?;
-    let print: String = sqlx::query_scalar(FINGERPRINT)
-        .fetch_one(&mut *tx)
+    let print = DB::fingerprint(&mut tx)
         .await
         .map_err(|err| err.to_string())?;
     tx.rollback().await.map_err(|err| err.to_string())?;
 
     match db.pool().await {
         Ok(pool) => {
-            let bare: String = sqlx::query_scalar(FINGERPRINT)
-                .fetch_one(&pool)
+            let mut conn = pool.acquire().await.map_err(|err| err.to_string())?;
+            let bare = DB::fingerprint(&mut conn)
                 .await
                 .map_err(|err| err.to_string())?;
             if bare != print {

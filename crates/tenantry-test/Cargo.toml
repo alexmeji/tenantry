@@ -10,9 +10,18 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["postgres"]
+## Harnesses on PostgreSQL isolation.
+postgres = ["tenantry-sqlx/postgres"]
+## Harnesses on MySQL isolation.
+mysql = ["tenantry-sqlx/mysql"]
+## Harnesses on SQLite isolation.
+sqlite = ["tenantry-sqlx/sqlite"]
+
 [dependencies]
 futures-util.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "migrate"] }
 tenantry.workspace = true
 # Not `workspace = true`: older Cargo can't turn off default features of an inherited dependency.
 # The harness doesn't need the tenant store.
@@ -22,6 +31,14 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 [dev-dependencies]
 futures-util.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "harness"
+required-features = ["postgres"]
+
+[[test]]
+name = "engines"
+required-features = ["mysql", "sqlite"]
 
 [lints]
 workspace = true

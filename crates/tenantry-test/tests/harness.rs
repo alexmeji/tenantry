@@ -11,10 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures_util::FutureExt as _;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
-use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Postgres};
 use tenantry::BoxError;
 use tenantry_sqlx::{Isolation, RowLevel, SchemaPerTenant, TenantDb, TenantPools, rls};
-use tenantry_test::IsolationHarness;
+use tenantry_test::{IsolationHarness, TestTenant};
 
 // ---- setup ---------------------------------------------------------------------------------
 
@@ -150,7 +150,7 @@ async fn panic_message(check: impl Future<Output = ()>) -> Option<String> {
 }
 
 /// The same checks for every mode: isolated code passes, leaky code is caught.
-async fn exercise(harness: &IsolationHarness, central: &PgPool) {
+async fn exercise(harness: &IsolationHarness<TestTenant, Postgres>, central: &PgPool) {
     harness
         .assert_isolated(|_| add_room(), |_| count_rooms())
         .await;

@@ -88,35 +88,54 @@ impl<T: Tenant, S: Sync> OptionalFromRequestParts<S> for CurrentTenant<T> {
 
 /// The current tenant's database: `Db(db)` gives a [`TenantDb`](tenantry_sqlx::TenantDb).
 ///
-/// Requires a `TenancyLayer` and a `SqlxBootstrapper`. No connection is opened by extracting it.
+/// PostgreSQL by default; `Db<MySql>` and `Db<Sqlite>` for the other engines (with the matching
+/// `tenantry-sqlx` feature).
+///
+/// Requires a `TenancyLayer` and a `SqlxBootstrapper` for the same engine. No connection is
+/// opened by extracting it.
 ///
 /// # Rejections
 ///
 /// - `404` if the request has no tenant;
-/// - `500` if no `SqlxBootstrapper` is registered (an application bug, logged).
+/// - `500` if no `SqlxBootstrapper` for this engine is registered (an application bug, logged).
 #[cfg(feature = "sqlx")]
-#[derive(Debug, Clone)]
-pub struct Db(pub tenantry_sqlx::TenantDb);
+pub struct Db<DB: tenantry_sqlx::Backend = tenantry_sqlx::Postgres>(
+    pub tenantry_sqlx::generic::TenantDb<DB>,
+);
 
 #[cfg(feature = "sqlx")]
-impl Deref for Db {
-    type Target = tenantry_sqlx::TenantDb;
+impl<DB: tenantry_sqlx::Backend> Clone for Db<DB> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
-    fn deref(&self) -> &tenantry_sqlx::TenantDb {
+#[cfg(feature = "sqlx")]
+impl<DB: tenantry_sqlx::Backend> std::fmt::Debug for Db<DB> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Db").field(&self.0).finish()
+    }
+}
+
+#[cfg(feature = "sqlx")]
+impl<DB: tenantry_sqlx::Backend> Deref for Db<DB> {
+    type Target = tenantry_sqlx::generic::TenantDb<DB>;
+
+    fn deref(&self) -> &tenantry_sqlx::generic::TenantDb<DB> {
         &self.0
     }
 }
 
 #[cfg(feature = "sqlx")]
-impl<S: Sync> FromRequestParts<S> for Db {
+impl<S: Sync, DB: tenantry_sqlx::Backend> FromRequestParts<S> for Db<DB> {
     type Rejection = Rejection;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         let ctx = context(parts).ok_or(Rejection::NoTenant)?;
-        match ctx.get::<tenantry_sqlx::TenantDb>() {
+        match ctx.get::<tenantry_sqlx::generic::TenantDb<DB>>() {
             Ok(db) => Ok(Self(db.clone())),
             Err(err) => {
-                tracing::error!(error = %err, "Db extractor used without a SqlxBootstrapper");
+                tracing::error!(error = %err, "Db extractor used without a SqlxBootstrapper for this engine");
                 Err(Rejection::Misconfigured)
             }
         }
