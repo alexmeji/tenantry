@@ -54,6 +54,10 @@ Row-level: one set of tables with a tenant column, filtered by Row-Level Securit
 let pool = TenantPool::row_level(&url).max_size(16).build().await?;
 ```
 
+When all `max_size` connections are in use, `transaction` waits up to `acquire_timeout` (5 seconds
+by default, `.acquire_timeout(Duration::from_secs(2))` to change it) and then fails with
+`Error::Exhausted`, which a handler usually answers with `503 Service Unavailable`.
+
 `build` refuses a role that bypasses Row-Level Security (a superuser, or `BYPASSRLS`). Create the
 policies with `tenantry_postgres::rls::policy_sql("rooms", "tenant_id", "text")`, and check that
 none is missing with `tenantry_postgres::rls::AUDIT_SQL`.

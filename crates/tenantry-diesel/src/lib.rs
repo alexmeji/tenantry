@@ -43,6 +43,9 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
+
+use deadpool::managed::{PoolError, TimeoutType};
 
 use diesel::QueryableByName;
 use diesel::sql_types::{Bool, Text};
@@ -65,6 +68,11 @@ pub enum Error {
     /// No connection could be had from the pool.
     #[error("connection pool: {0}")]
     Pool(String),
+    /// Every connection stayed in use for the
+    /// [acquire timeout](TenantPoolBuilder::acquire_timeout). Usually answered with
+    /// `503 Service Unavailable`.
+    #[error("every connection is in use; none was free within the acquire timeout")]
+    Exhausted,
     /// A query failed.
     #[error(transparent)]
     Query(#[from] diesel::result::Error),
@@ -153,7 +161,7 @@ impl TenantPool {
             .pool
             .get()
             .await
-            .map_err(|err| E::from(Error::Pool(err.to_string())))?;
+            .map_err(|err| E::from(pool_error(err)))?;
         let conn: &mut AsyncPgConnection = &mut conn;
 
         type Tm = <AsyncPgConnection as AsyncConnection>::TransactionManager;
@@ -204,6 +212,7 @@ pub struct TenantPoolBuilder {
     url: String,
     strategy: Strategy,
     max_size: usize,
+    acquire_timeout: Duration,
 }
 
 impl fmt::Debug for TenantPoolBuilder {
@@ -211,6 +220,7 @@ impl fmt::Debug for TenantPoolBuilder {
         // No URL: it may hold a password.
         f.debug_struct("TenantPoolBuilder")
             .field("max_size", &self.max_size)
+            .field("acquire_timeout", &self.acquire_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -221,6 +231,7 @@ impl TenantPoolBuilder {
             url: url.to_owned(),
             strategy,
             max_size: 10,
+            acquire_timeout: Duration::from_secs(5),
         }
     }
 
@@ -228,6 +239,15 @@ impl TenantPoolBuilder {
     #[must_use]
     pub fn max_size(mut self, max_size: usize) -> Self {
         self.max_size = max_size.max(1);
+        self
+    }
+
+    /// How long [`TenantPool::transaction`] waits for a free connection when all
+    /// [`max_size`](Self::max_size) are in use, before it fails with [`Error::Exhausted`]
+    /// (default 5 seconds).
+    #[must_use]
+    pub const fn acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.acquire_timeout = timeout;
         self
     }
 
@@ -274,13 +294,12 @@ impl TenantPoolBuilder {
             AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(&self.url, config);
         let pool = Pool::builder(manager)
             .max_size(self.max_size)
+            .runtime(deadpool::Runtime::Tokio1)
+            .wait_timeout(Some(self.acquire_timeout))
             .build()
             .map_err(|err| Error::Pool(err.to_string()))?;
 
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|err| Error::Pool(err.to_string()))?;
+        let mut conn = pool.get().await.map_err(pool_error)?;
         if matches!(self.strategy, Strategy::RowLevel) {
             #[derive(QueryableByName)]
             struct Bypass {
@@ -302,5 +321,13 @@ impl TenantPoolBuilder {
             pool,
             strategy: Arc::new(self.strategy),
         })
+    }
+}
+
+/// A pool error as an [`Error`]: a wait that timed out is [`Error::Exhausted`].
+fn pool_error<E: fmt::Display>(err: PoolError<E>) -> Error {
+    match err {
+        PoolError::Timeout(TimeoutType::Wait) => Error::Exhausted,
+        err => Error::Pool(err.to_string()),
     }
 }

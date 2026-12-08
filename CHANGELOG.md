@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## tenantry-diesel [0.2.1] - 2026-12-08
+
+### Fixed
+
+- `TenantPool::transaction` waited forever for a connection when all of them were in use, since
+  the pool had no wait timeout. It now waits up to `TenantPoolBuilder::acquire_timeout` (default
+  5 seconds) and fails with the new `Error::Exhausted`.
+
 ## [0.2.1] - 2026-12-08
 
 `tenantry` and `tenantry-laravel` only; the other crates stay at 0.2.0.

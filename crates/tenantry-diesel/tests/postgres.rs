@@ -293,6 +293,60 @@ async fn row_level_security() {
     scratch.drop().await;
 }
 
+/// With every connection in use, a transaction gives up after the acquire timeout instead of
+/// waiting forever.
+#[tokio::test]
+async fn a_full_pool_fails_with_exhausted_after_the_acquire_timeout() {
+    use std::time::Duration;
+
+    let Some(admin) = admin_url() else { return };
+    let scratch = Scratch::new(admin).await;
+    let pool = TenantPool::schema(&scratch.url(true), "tenant_")
+        .unwrap()
+        .max_size(1)
+        .acquire_timeout(Duration::from_millis(100))
+        .build()
+        .await
+        .unwrap();
+    let tenancy = Tenancy::builder(InMemoryStore::<Hotel>::new()).build();
+
+    let (release, hold) = tokio::sync::oneshot::channel::<()>();
+    let (taken, held) = tokio::sync::oneshot::channel::<()>();
+    let busy = tokio::spawn({
+        let (pool, tenancy) = (pool.clone(), tenancy.clone());
+        async move {
+            tenancy
+                .run(hotel("acme"), async move {
+                    pool.transaction(async |_conn| {
+                        taken.send(()).unwrap();
+                        hold.await.unwrap();
+                        Ok::<_, Error>(())
+                    })
+                    .await
+                })
+                .await
+        }
+    });
+    held.await.unwrap();
+
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(10),
+        tenancy.run(hotel("globex"), {
+            let pool = pool.clone();
+            async move { pool.transaction(async |_conn| Ok::<_, Error>(())).await }
+        }),
+    )
+    .await
+    .expect("the transaction waited past the acquire timeout")
+    .unwrap();
+    assert!(matches!(blocked, Err(Error::Exhausted)), "{blocked:?}");
+
+    release.send(()).unwrap();
+    busy.await.unwrap().unwrap().unwrap();
+    drop(pool);
+    scratch.drop().await;
+}
+
 /// The transaction future can move between threads (an Axum handler needs that).
 #[allow(dead_code)]
 fn transaction_is_send(pool: TenantPool) {

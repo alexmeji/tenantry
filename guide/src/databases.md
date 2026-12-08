@@ -27,6 +27,9 @@ let names: Vec<String> = pool
     .await?;
 ```
 
+A transaction that finds every connection in use waits up to `acquire_timeout` (default 5
+seconds), then fails with `Error::Exhausted`: answer it with a 503.
+
 Every tenant query runs in a transaction that sets the tenant with a transaction-local setting,
 so nothing outlives it: not a commit, a rollback, or a dropped future. For database per tenant,
 use `tenantry-sqlx`, which budgets connections across per-tenant pools.

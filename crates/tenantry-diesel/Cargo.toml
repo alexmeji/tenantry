@@ -2,7 +2,7 @@
 name = "tenantry-diesel"
 description = "Diesel (diesel-async) support for tenantry: schema-per-tenant and row-level isolation on PostgreSQL"
 readme = "../../README.md"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +13,8 @@ categories.workspace = true
 [dependencies]
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
+# diesel-async's deadpool, with a runtime so that waiting for a connection can time out.
+deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 tenantry = { path = "../tenantry", version = "0.2.0", default-features = false }
 tenantry-postgres.workspace = true
 thiserror.workspace = true

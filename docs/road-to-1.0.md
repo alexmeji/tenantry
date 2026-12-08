@@ -86,8 +86,8 @@ Each crate gets its own `version`. Wrapping sqlx is not realistic: it is the poi
    method a supported API.
 3. **`tenantry-diesel` can wait forever for a connection.** deadpool's timeouts default to none, so
    a full pool blocks `transaction()` indefinitely. `Error::Pool(String)` also drops the source.
-   Add `acquire_timeout` (default 5 s, as elsewhere) and `Error::Exhausted`. Adding both is
-   additive and can ship in a 0.2 patch; changing `Pool(String)` is breaking.
+   **Done in tenantry-diesel 0.2.1:** `acquire_timeout` (default 5 s) and `Error::Exhausted`.
+   Still open, and breaking: `Pool(String)` should keep its source.
 4. **`tenantry-laravel`'s `TenantFleet::migrate(only, concurrency, continue_on_error)`** repeats
    what the core's `ForEachTenant` does, with positional arguments that can't grow. Build on
    `ForEachTenant` and return a `FleetReport`. *Breaking.*
@@ -157,7 +157,6 @@ Each crate gets its own `version`. Wrapping sqlx is not realistic: it is the poi
 ## Order of work
 
 1. Settle the versioning policy (section 1); it decides which crates must be frozen at all.
-2. Ship the additive diesel timeout fix (3.3) as a 0.2 patch: it is a hang, not only an API
-   question.
+2. ~~Ship the additive diesel timeout fix (3.3) as a 0.2 patch.~~ Done: tenantry-diesel 0.2.1.
 3. Do the breaking changes in one 0.3 release, with deprecated aliases for the renames.
 4. Let 0.3 run in real applications for a while, then release 1.0 for the crates that can freeze.
