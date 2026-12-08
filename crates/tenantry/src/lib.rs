@@ -24,6 +24,7 @@
 //! See `docs/design.md` in the repository for the full rationale.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod bootstrap;
 mod context;

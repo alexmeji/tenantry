@@ -247,6 +247,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo +1.94 test --workspace --all-features          # the minimum supported Rust version
 cargo clippy -p tenantry-sqlx --no-default-features --features sqlite --all-targets -- -D warnings
+cargo deny check                                      # advisories, licenses, sources
 ```
 
 The examples double as end-to-end checks. Most need the databases:
@@ -270,6 +271,15 @@ cargo run -p tenantry-examples --bin engines -- mysql-schema
 
 The design and its reasons are in [`docs/design.md`](docs/design.md); the build journal in
 [`docs/journal`](docs/journal) explains how past decisions were made.
+
+### Releasing
+
+Releases are cut with [release-plz](https://release-plz.dev), and only by maintainers. The
+workflow is off until the repository variable `RELEASE_PLZ` is set to `enabled` and the
+`CARGO_REGISTRY_TOKEN` secret holds a crates.io token. Then every push to `main` opens or updates
+a release pull request with the version bumps, checked with `cargo-semver-checks` against the
+published crates. Merging that pull request publishes the crates and tags the release. Update
+[`CHANGELOG.md`](CHANGELOG.md) in the release pull request.
 
 ### Reporting a vulnerability
 

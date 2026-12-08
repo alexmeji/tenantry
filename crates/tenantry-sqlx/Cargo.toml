@@ -1,6 +1,6 @@
 [package]
 name = "tenantry-sqlx"
-description = "Per-tenant PostgreSQL pools, provisioning and migrations for tenantry, on sqlx"
+description = "Tenant databases, schemas and row-level isolation on PostgreSQL, MySQL and SQLite for tenantry, on sqlx"
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
@@ -67,3 +67,4 @@ required-features = ["sqlite"]
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

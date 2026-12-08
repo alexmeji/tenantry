@@ -1,0 +1,51 @@
+name: Release
+
+# Off until the repository variable RELEASE_PLZ is set to "enabled". Publishing also needs the
+# CARGO_REGISTRY_TOKEN secret. See "Releasing" in the README.
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  # Opens or updates a pull request that bumps versions. Merging it publishes.
+  release-pr:
+    name: Release pull request
+    if: vars.RELEASE_PLZ == 'enabled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  # Publishes the crates whose version isn't on crates.io yet, when a release pull request lands.
+  release:
+    name: Publish
+    if: vars.RELEASE_PLZ == 'enabled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

@@ -12,6 +12,7 @@
 //! that talks to PostgreSQL through an isolated connection is isolated.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod name;
 pub mod rls;

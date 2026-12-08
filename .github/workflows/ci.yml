@@ -67,6 +67,15 @@ jobs:
       - name: Build every example
         run: cargo build -p tenantry-examples --bins
 
+  deny:
+    name: cargo-deny (advisories, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
   test-macos:
     name: test (macos, no database)
     runs-on: macos-latest

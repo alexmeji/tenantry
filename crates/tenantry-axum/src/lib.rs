@@ -27,6 +27,7 @@
 //! (wrong tenant type, missing bootstrapper) are a `500`, with the details only in the logs.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::ops::Deref;
 use std::sync::Arc;

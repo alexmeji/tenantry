@@ -29,6 +29,7 @@
 //! See `docs/design.md` in the repository for the design and the threat model.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod backend;
 mod db;
