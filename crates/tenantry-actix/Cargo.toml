@@ -1,0 +1,40 @@
+[package]
+name = "tenantry-actix"
+description = "Actix Web middleware and extractors for tenantry"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["sqlx"]
+## The `Db` extractor (the current tenant's `tenantry_sqlx::TenantDb`).
+sqlx = ["dep:tenantry-sqlx"]
+## Counts requests by outcome through the `metrics` facade (`tenantry_requests_total`).
+metrics = ["dep:metrics"]
+
+[dependencies]
+actix-web = { version = "4.21", default-features = false }
+futures-core.workspace = true
+http.workspace = true
+metrics = { version = "0.25", optional = true }
+pin-project-lite.workspace = true
+tenantry = { workspace = true, features = ["http"] }
+tenantry-sqlx = { workspace = true, optional = true }
+tracing.workspace = true
+
+[dev-dependencies]
+actix-web = { version = "4.21", default-features = false, features = ["macros"] }
+futures-util.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

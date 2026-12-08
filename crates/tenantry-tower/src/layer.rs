@@ -11,7 +11,7 @@ use http::{Request, Response, StatusCode, header};
 use http_body::Body;
 use tenantry::resolve::gate::{Decision, Gate, GateBuilder, Rejection};
 use tenantry::resolve::{Authorizer, TenantResolver};
-use tenantry::{Tenancy, TenancyError, TenantStore};
+use tenantry::{Tenancy, TenantStore};
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -291,7 +291,7 @@ where
                     "internal error",
                 ))
             }
-            Err(err) => Ok(init_rejection(&err)),
+            Err(err) => Ok(reject(Rejection::initialization_failed(&err))),
         }
     }
 }
@@ -332,28 +332,4 @@ fn reject<B>(why: Rejection) -> Response<TenantBody<B>> {
         );
     }
     res
-}
-
-fn init_rejection<B>(err: &TenancyError) -> Response<TenantBody<B>> {
-    match err {
-        TenancyError::Listener {
-            event: "initializing",
-            ..
-        } => {
-            outcome("unavailable");
-            tracing::info!(
-                error = err as &dyn std::error::Error,
-                "tenant initialization vetoed"
-            );
-            rejection(StatusCode::SERVICE_UNAVAILABLE, "service unavailable")
-        }
-        _ => {
-            outcome("error");
-            tracing::error!(
-                error = err as &dyn std::error::Error,
-                "tenant initialization failed"
-            );
-            rejection(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-        }
-    }
 }

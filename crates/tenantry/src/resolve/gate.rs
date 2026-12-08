@@ -61,17 +61,44 @@ pub enum Rejection {
     Forbidden,
     /// A bearer token failed verification.
     Unauthorized,
-    /// The tenant store failed.
+    /// An `Initializing` listener vetoed the tenant (for example, maintenance mode).
+    Unavailable,
+    /// The tenant store, or tenancy initialization, failed.
     Internal,
 }
 
 impl Rejection {
-    /// The HTTP status to answer with: 404, 401 or 500.
+    /// The rejection for a request whose tenancy failed to initialize (from
+    /// [`Tenancy::run`](crate::Tenancy::run)): `Unavailable` for a listener veto, `Internal`
+    /// otherwise. Logs the error.
+    #[must_use]
+    pub fn initialization_failed(err: &crate::TenancyError) -> Self {
+        if let crate::TenancyError::Listener {
+            event: "initializing",
+            ..
+        } = err
+        {
+            tracing::info!(
+                error = err as &dyn std::error::Error,
+                "tenant initialization vetoed"
+            );
+            Self::Unavailable
+        } else {
+            tracing::error!(
+                error = err as &dyn std::error::Error,
+                "tenant initialization failed"
+            );
+            Self::Internal
+        }
+    }
+
+    /// The HTTP status to answer with: 404, 401, 503 or 500.
     #[must_use]
     pub fn status(self) -> u16 {
         match self {
             Self::NotFound | Self::Forbidden => 404,
             Self::Unauthorized => 401,
+            Self::Unavailable => 503,
             Self::Internal => 500,
         }
     }
@@ -82,6 +109,7 @@ impl Rejection {
         match self {
             Self::NotFound | Self::Forbidden => "not found",
             Self::Unauthorized => "unauthorized",
+            Self::Unavailable => "service unavailable",
             Self::Internal => "internal error",
         }
     }
@@ -92,13 +120,14 @@ impl Rejection {
         self == Self::Unauthorized
     }
 
-    /// A label for metrics: `not_found`, `forbidden`, `unauthorized` or `error`.
+    /// A label for metrics: `not_found`, `forbidden`, `unauthorized`, `unavailable` or `error`.
     #[must_use]
     pub fn outcome(self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
             Self::Forbidden => "forbidden",
             Self::Unauthorized => "unauthorized",
+            Self::Unavailable => "unavailable",
             Self::Internal => "error",
         }
     }

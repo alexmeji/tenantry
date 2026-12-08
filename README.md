@@ -231,6 +231,7 @@ See [`examples/isolation_tests.rs`](examples/isolation_tests.rs).
 | [`tenantry-sqlx`](crates/tenantry-sqlx) | The three strategies on sqlx, for PostgreSQL, MySQL and SQLite: pools, `TenantDb`, provisioning, migrations, a tenant store. |
 | [`tenantry-tower`](crates/tenantry-tower) | `TenancyLayer`: resolves the tenant per request, for Axum, Tonic and any Tower service. |
 | [`tenantry-axum`](crates/tenantry-axum) | The `CurrentTenant<T>` and `Db` extractors. |
+| [`tenantry-actix`](crates/tenantry-actix) | `TenancyMiddleware` and the `CurrentTenant<T>` and `Db` extractors for Actix Web. Same rules as the Tower layer. |
 | [`tenantry-test`](crates/tenantry-test) | The isolation test harness. |
 
 How it works and why: [`docs/design.md`](docs/design.md), and the build journal in
