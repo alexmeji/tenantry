@@ -210,6 +210,73 @@ See [`examples/isolation_tests.rs`](examples/isolation_tests.rs).
 How it works and why: [`docs/design.md`](docs/design.md), and the build journal in
 [`docs/journal`](docs/journal).
 
+## Contributing
+
+Contributions are welcome: bug reports, documentation, tests and code. For anything larger than
+a small fix, open an issue first so we can agree on the approach.
+
+### Setup
+
+You need Rust 1.94 or newer and Docker.
+
+```sh
+git clone https://github.com/alexmeji/tenantry
+cd tenantry
+docker compose up -d --wait   # PostgreSQL 17 on :55432, MySQL 8.4 on :53306
+```
+
+### Running the tests
+
+CI runs the unit tests, the SQLite tests, lints and docs. **The PostgreSQL and MySQL
+integration tests run locally**: without a database URL they skip themselves, so run them with
+the databases up before opening a pull request.
+
+```sh
+export TENANTRY_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:55432/postgres
+export TENANTRY_TEST_MYSQL_URL=mysql://root:mysql@localhost:53306/mysql
+export TENANTRY_REQUIRE_DB=1   # a missing database fails instead of skipping
+
+cargo test --workspace --all-features
+```
+
+Before a pull request, these must pass too (CI checks them):
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo +1.94 test --workspace --all-features          # the minimum supported Rust version
+cargo clippy -p tenantry-sqlx --no-default-features --features sqlite --all-targets -- -D warnings
+```
+
+The examples double as end-to-end checks. Most need the databases:
+
+```sh
+cargo run -p tenantry-examples --bin isolation_tests
+cargo run -p tenantry-examples --bin engines -- mysql-schema
+```
+
+### Guidelines
+
+- **Every fix comes with a test that fails without it.** Isolation bugs pass silently, so a test
+  that can't fail proves nothing. Run the test against the code without your fix and check that
+  it fails.
+- **Isolation is enforced below application code.** Features that rely on every query
+  remembering a filter won't be merged as isolation.
+- Public items need doc comments, `unsafe` is forbidden, and clippy runs with `-D warnings`.
+- Small, focused commits with messages that explain *why*. Add a line to the
+  [changelog](CHANGELOG.md) for user-visible changes.
+- Code, docs and commit messages are in English.
+
+The design and its reasons are in [`docs/design.md`](docs/design.md); the build journal in
+[`docs/journal`](docs/journal) explains how past decisions were made.
+
+### Reporting a vulnerability
+
+Please don't open a public issue for a security problem. Report it privately through GitHub's
+[security advisories](https://github.com/alexmeji/tenantry/security/advisories/new). We'll
+acknowledge it within a few days.
+
 ## License
 
 Licensed under either of
