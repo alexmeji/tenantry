@@ -1,5 +1,11 @@
 # tenantry
 
+[![crates.io](https://img.shields.io/crates/v/tenantry.svg)](https://crates.io/crates/tenantry)
+[![docs.rs](https://img.shields.io/docsrs/tenantry)](https://docs.rs/tenantry)
+[![CI](https://github.com/alexmeji/tenantry/actions/workflows/ci.yml/badge.svg)](https://github.com/alexmeji/tenantry/actions/workflows/ci.yml)
+[![MSRV 1.94](https://img.shields.io/badge/MSRV-1.94-blue.svg)](https://github.com/alexmeji/tenantry#contributing)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
 Multi-tenancy for Rust services: framework-agnostic and secure by default. Each tenant gets its
 own database, its own schema, or its own rows in shared tables (enforced by PostgreSQL Row-Level
 Security), on PostgreSQL, MySQL or SQLite. The isolation holds for any code that uses the
@@ -16,7 +22,7 @@ connection: plain sqlx, SeaORM or raw SQL.
   migrations and fleet runs with bounded concurrency; background jobs that carry their tenant.
 - **Testable.** `tenantry-test` checks *your* code for cross-tenant leaks against a real database.
 
-> **Status: 0.1, pre-release.** The API may change before 1.0. Requires Rust 1.94+ and Tokio.
+> **Status: 0.1.** The API may change before 1.0. Requires Rust 1.94+ and Tokio.
 
 ## Quickstart
 
@@ -303,9 +309,11 @@ published crates. Merging that pull request publishes the crates and tags the re
 
 ### Reporting a vulnerability
 
-Please don't open a public issue for a security problem. Report it privately through GitHub's
-[security advisories](https://github.com/alexmeji/tenantry/security/advisories/new). We'll
-acknowledge it within a few days.
+Please don't open a public issue for a security problem. See [`SECURITY.md`](SECURITY.md).
+
+### Code of conduct
+
+This project follows the [Rust Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
