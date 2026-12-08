@@ -29,10 +29,14 @@ async fn setup() -> Option<(sqlx::PgPool, String, PgConnectOptions, PgConnectOpt
     let setup = format!(
         "CREATE TABLE rooms (id bigserial PRIMARY KEY, tenant_id text NOT NULL, name text NOT NULL);
          CREATE TABLE settings (key text PRIMARY KEY, tenant_id text NOT NULL);
+         CREATE TABLE invoices (id bigserial PRIMARY KEY, tenant_id bigint NOT NULL, total int NOT NULL);
          {policy}
-         GRANT SELECT, INSERT, UPDATE, DELETE ON rooms, settings TO \"{role}\";
+         {numeric_policy}
+         GRANT SELECT, INSERT, UPDATE, DELETE ON rooms, settings, invoices TO \"{role}\";
+         GRANT USAGE ON SEQUENCE invoices_id_seq TO \"{role}\";
          GRANT USAGE ON SEQUENCE rooms_id_seq TO \"{role}\";",
         policy = rls::policy_sql("rooms", "tenant_id", "text").unwrap(),
+        numeric_policy = rls::policy_sql("invoices", "tenant_id", "bigint").unwrap(),
     );
     let mut conn = sqlx::PgConnection::connect_with(&owner).await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
@@ -380,6 +384,65 @@ async fn fleet_migrations_are_refused_in_row_level_mode() {
         .unwrap_err();
     assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
 
+    row_level.pool().close().await;
+    teardown(&admin, &database).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numeric_tenant_columns_only_match_the_canonical_id() {
+    let Some((admin, database, _owner, app)) = setup().await else {
+        return;
+    };
+    let row_level = RowLevel::builder(app)
+        .max_connections(2)
+        .build()
+        .await
+        .unwrap();
+    let tenancy = Tenancy::builder(InMemoryStore::<Hotel>::new())
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(row_level.clone()))
+        .build();
+    let invoices = || async {
+        let pool = TenantDb::current().unwrap().pool().await.unwrap();
+        sqlx::query_scalar::<_, i32>("SELECT total FROM invoices")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+
+    tenancy
+        .run(hotel("7"), async {
+            let pool = TenantDb::current().unwrap().pool().await.unwrap();
+            sqlx::query("INSERT INTO invoices (total) VALUES (100)")
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    assert_eq!(tenancy.run(hotel("7"), invoices()).await.unwrap(), [100]);
+    // Other spellings of 7 are other tenants: they see nothing and can't write as 7.
+    for alias in ["07", "007"] {
+        assert!(
+            tenancy
+                .run(hotel(alias), invoices())
+                .await
+                .unwrap()
+                .is_empty(),
+            "{alias}"
+        );
+        let insert = tenancy
+            .run(hotel(alias), async {
+                let pool = TenantDb::current().unwrap().pool().await.unwrap();
+                sqlx::query("INSERT INTO invoices (total) VALUES (1)")
+                    .execute(&pool)
+                    .await
+            })
+            .await
+            .unwrap();
+        assert!(insert.is_err(), "{alias}");
+    }
+
+    drop(tenancy);
     row_level.pool().close().await;
     teardown(&admin, &database).await;
 }

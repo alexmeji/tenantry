@@ -57,9 +57,19 @@ pub fn policy_sql(table: &str, column: &str, column_type: &str) -> Result<String
     if !COLUMN_TYPES.contains(&column_type) {
         return Err(InvalidName::new("unsupported tenant column type"));
     }
-    let current = format!("NULLIF(current_setting('{TENANT_SETTING}', true), '')::{column_type}");
+    let setting = format!("NULLIF(current_setting('{TENANT_SETTING}', true), '')");
+    let default = format!("{setting}::{column_type}");
+    // The policy's tenant, in a subquery so PostgreSQL computes it once per query rather than
+    // once per row. It is NULL (no rows, no writes) unless the setting is the canonical text of
+    // its value: otherwise ids `7`, `07` and `007` would all be tenant 7 in a `bigint` column,
+    // and a uuid id with or without hyphens the same tenant. (A column default can't hold a
+    // subquery; a non-canonical id there still fails the policy's `WITH CHECK`.)
+    let current = format!(
+        "(SELECT v FROM (SELECT {setting}::{column_type} AS v, {setting} AS s) t \
+         WHERE v::text = s)"
+    );
     Ok(format!(
-        "ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT {current};\n\
+        "ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT {default};\n\
          ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;\n\
          ALTER TABLE {table} FORCE ROW LEVEL SECURITY;\n\
          CREATE POLICY tenantry_isolation ON {table} USING ({column} = {current}) WITH CHECK ({column} = {current});\n"
