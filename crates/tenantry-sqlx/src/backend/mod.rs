@@ -124,11 +124,12 @@ pub trait Backend: sqlx::Database + sealed::Sealed {
 
     /// Readies a shared connection for the pool when it is released: no tenant, and no session
     /// state a later tenant could read. `Ok(false)` means the connection can't be made clean and
-    /// must be closed.
+    /// must be closed. `check_user_variables` (MySQL) closes connections that set user variables.
     #[doc(hidden)]
     fn release(
         conn: &mut Self::Connection,
         mode: Mode,
+        check_user_variables: bool,
     ) -> BoxFuture<'_, std::result::Result<bool, sqlx::Error>>;
 
     /// The setting for a tenant's schema.

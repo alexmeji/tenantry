@@ -163,6 +163,7 @@ impl Backend for Postgres {
     fn release(
         conn: &mut PgConnection,
         mode: Mode,
+        _check_user_variables: bool,
     ) -> BoxFuture<'_, std::result::Result<bool, sqlx::Error>> {
         Box::pin(async move {
             // A transaction opened with raw SQL (`BEGIN` in a script) is invisible to sqlx, so it

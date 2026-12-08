@@ -22,6 +22,10 @@ use crate::shared::{SchemaMarker, SchemaPerTenant, SharedPoolBuilder};
 /// so that an unqualified table name outside a tenant scope fails.
 pub(crate) const NO_TENANT_DATABASE: &str = "tenantry_no_tenant";
 
+/// The user variables the current session has set.
+const COUNT_USER_VARIABLES: &str = "SELECT COUNT(*) FROM performance_schema.user_variables_by_thread \
+     WHERE thread_id = PS_CURRENT_THREAD_ID()";
+
 /// Quotes a MySQL identifier. Names are validated first; doubling the backtick is MySQL's escape.
 fn quote(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
@@ -206,19 +210,27 @@ impl Backend for MySql {
     fn release(
         conn: &mut MySqlConnection,
         _mode: Mode,
+        check_user_variables: bool,
     ) -> BoxFuture<'_, std::result::Result<bool, sqlx::Error>> {
         Box::pin(async move {
             // Roll back a transaction left open with raw SQL (sqlx rolls back its own), then
             // leave the tenant's database. `USE` isn't transactional on MySQL, so no rollback can
             // bring the tenant back.
             conn.clear_cached_statements().await?;
-            sqlx::raw_sql(AssertSqlSafe(format!(
-                "ROLLBACK; USE {}",
-                quote(NO_TENANT_DATABASE)
-            )))
-            .execute(&mut *conn)
-            .await?;
-            Ok(true)
+            let reset = format!("ROLLBACK; USE {}", quote(NO_TENANT_DATABASE));
+            if !check_user_variables {
+                sqlx::raw_sql(AssertSqlSafe(reset))
+                    .execute(&mut *conn)
+                    .await?;
+                return Ok(true);
+            }
+            // In the same round trip, count the user variables this session set. MySQL can't
+            // unset them (one set to NULL still exists), so a connection with any is closed.
+            let row = sqlx::raw_sql(AssertSqlSafe(format!("{reset}; {COUNT_USER_VARIABLES}")))
+                .fetch_one(&mut *conn)
+                .await?;
+            let variables: i64 = sqlx::Row::try_get(&row, 0)?;
+            Ok(variables == 0)
         })
     }
 
@@ -300,6 +312,16 @@ impl SchemaPerTenant<MySql> {
 }
 
 impl SharedPoolBuilder<MySql, SchemaMarker> {
+    /// Keeps connections that set user variables (`SET @x = ...`) in the pool instead of closing
+    /// them. Their variables are then readable by the next tenant to use the connection, so only
+    /// call this if no code keeps tenant data in user variables. It also drops the need for
+    /// `SELECT` on `performance_schema.user_variables_by_thread`.
+    #[must_use]
+    pub fn allow_user_variables(mut self) -> Self {
+        self.check_user_variables = false;
+        self
+    }
+
     /// Makes sure the empty `tenantry_no_tenant` database exists, then connects (one
     /// connection, to validate the settings).
     ///
@@ -307,6 +329,8 @@ impl SharedPoolBuilder<MySql, SchemaMarker> {
     ///
     /// [`Error::Config`] if `tenantry_no_tenant` has tables: connections without a tenant use
     /// that database, so its tables would be visible to code that forgot the tenant.
+    /// [`Error::Config`] if the user can't read `performance_schema.user_variables_by_thread`
+    /// (grant `SELECT` on it, or call [`allow_user_variables`](Self::allow_user_variables)).
     /// [`Error::InvalidName`] for a bad prefix, and connection errors (including a missing
     /// `CREATE` privilege when `tenantry_no_tenant` doesn't exist yet).
     pub async fn build(self) -> Result<SchemaPerTenant<MySql>> {
@@ -331,7 +355,19 @@ impl SharedPoolBuilder<MySql, SchemaMarker> {
         .bind(NO_TENANT_DATABASE)
         .fetch_one(&mut conn)
         .await?;
+        let can_check_variables = !self.check_user_variables
+            || sqlx::raw_sql(COUNT_USER_VARIABLES)
+                .fetch_one(&mut conn)
+                .await
+                .is_ok();
         conn.close().await?;
+        if !can_check_variables {
+            return Err(Error::Config(
+                "the pool's user can't read performance_schema.user_variables_by_thread, which \
+                 schema per tenant uses to close connections that set user variables: grant \
+                 SELECT on it, or call allow_user_variables()",
+            ));
+        }
         if tables > 0 {
             return Err(Error::Config(
                 "the `tenantry_no_tenant` database must stay empty: drop its tables",

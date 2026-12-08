@@ -200,6 +200,7 @@ impl Backend for Sqlite {
     fn release(
         _conn: &mut SqliteConnection,
         _mode: Mode,
+        _check_user_variables: bool,
     ) -> BoxFuture<'_, std::result::Result<bool, sqlx::Error>> {
         // Unreachable: no shared pool can be built for SQLite.
         Box::pin(async { Ok(true) })

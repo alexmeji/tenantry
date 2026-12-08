@@ -37,6 +37,8 @@ serde = { workspace = true, features = ["derive"] }
 tenantry = { workspace = true, features = ["serde"] }
 futures-util.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# TLS lets tests log in as a new MySQL 8.4 user (caching_sha2_password) without RSA.
+sqlx = { workspace = true, features = ["tls-rustls-ring"] }
 
 [lints]
 workspace = true

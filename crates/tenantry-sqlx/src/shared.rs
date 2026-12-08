@@ -178,13 +178,16 @@ impl<DB: Backend> RowLevel<DB> {
 ///
 /// When a connection goes back to the pool, its tenant is cleared and session state is dropped:
 /// on PostgreSQL temporary tables and advisory locks, and a connection still inside a transaction
-/// opened with raw SQL is closed; on MySQL an open transaction is rolled back. **MySQL user
-/// variables (`SET @x = ...`) survive**: MySQL can't clear them without reconnecting, so don't
-/// keep tenant data in them on a shared pool.
+/// opened with raw SQL is closed; on MySQL an open transaction is rolled back, and a connection
+/// that set user variables (`SET @x = ...`) is closed, since MySQL can't clear them without
+/// reconnecting. That check reads `performance_schema`, so the pool's user needs
+/// `GRANT SELECT ON performance_schema.user_variables_by_thread`; `build` fails without it (see
+/// `allow_user_variables` on the MySQL builder).
 ///
-/// One pool serves every tenant, with no per-tenant cap: a tenant running many slow queries can
-/// hold all of its connections. Where tenants must not slow each other down, use a database per
-/// tenant.
+/// One pool serves every tenant. By default there is no per-tenant cap, so a tenant running many
+/// slow queries can hold all of its connections: set
+/// [`max_connections_per_tenant`](SharedPoolBuilder::max_connections_per_tenant), or use a
+/// database per tenant.
 ///
 /// On MySQL every checkout switches database, and MySQL binds prepared statements to the database
 /// they were prepared in, so a connection's statement cache is cleared each time and queries are
@@ -254,6 +257,8 @@ pub struct SharedPoolBuilder<DB: Backend, M> {
     pub(crate) allow_rls_bypass: bool,
     pub(crate) transactions_only: bool,
     per_tenant: Option<u32>,
+    /// MySQL: close connections that come back with user variables set.
+    pub(crate) check_user_variables: bool,
     pub(crate) prefix: String,
     pub(crate) extra_search_path: Vec<String>,
     _mode: PhantomData<M>,
@@ -278,6 +283,7 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
             allow_rls_bypass: false,
             transactions_only: false,
             per_tenant: None,
+            check_user_variables: true,
             prefix: String::from("tenant_"),
             extra_search_path: Vec::new(),
             _mode: PhantomData,
@@ -332,6 +338,7 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
         // Behind a transaction-mode pooler, a session-level tenant setting is unsafe: hooks only
         // ever clear it.
         let ambient = !self.transactions_only;
+        let check_user_variables = self.check_user_variables;
 
         let pool = PoolOptions::<DB>::new()
             .max_connections(self.max_connections)
@@ -365,11 +372,12 @@ impl<DB: Backend, M> SharedPoolBuilder<DB, M> {
             .after_release(move |conn, _| {
                 Box::pin(async move {
                     // Keep the connection only if it is clean again; otherwise sqlx closes it.
-                    match DB::release(conn, mode).await {
+                    match DB::release(conn, mode, check_user_variables).await {
                         Ok(true) => Ok(true),
                         Ok(false) => {
                             tracing::warn!(
-                                "a tenant connection came back inside a transaction; closing it"
+                                "a tenant connection came back with session state that can't be \
+                                 cleared (an open transaction or user variables); closing it"
                             );
                             Ok(false)
                         }

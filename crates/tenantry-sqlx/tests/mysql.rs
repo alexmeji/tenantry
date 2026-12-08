@@ -496,3 +496,98 @@ async fn a_tenant_without_a_database_does_not_stall_the_others() {
     schemas.pool().close().await;
     drop_databases(&admin, &prefix).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn user_variables_do_not_reach_the_next_tenant() {
+    let prefix = common::unique_prefix();
+    let Some(options) = options() else { return };
+    let admin = admin(&options).await;
+    let schemas = locked(&admin, async {
+        SchemaPerTenant::builder(options)
+            .schema_prefix(&prefix)
+            .max_connections(1)
+            .build()
+            .await
+            .unwrap()
+    })
+    .await;
+    let isolation = Isolation::from(schemas.clone());
+    for id in ["alpha", "beta"] {
+        isolation.provision(&hotel(id)).await.unwrap();
+    }
+    let tenancy = Tenancy::builder(InMemoryStore::with_tenants([hotel("alpha"), hotel("beta")]))
+        .bootstrapper(SqlxBootstrapper::<Hotel>::new(isolation.clone()))
+        .build();
+
+    tenancy
+        .run(hotel("alpha"), async {
+            let mut conn = TenantDb::current().unwrap().acquire().await.unwrap();
+            sqlx::raw_sql("SET @api_key = 'secret-of-alpha'")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    // One connection in the pool: beta gets the same one, or a new one if it was closed.
+    let seen: Option<String> = tenancy
+        .run(hotel("beta"), async {
+            let mut conn = TenantDb::current().unwrap().acquire().await.unwrap();
+            sqlx::query_scalar("SELECT @api_key")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    assert_eq!(seen, None, "beta read a variable alpha set");
+
+    drop(tenancy);
+    schemas.pool().close().await;
+    drop_databases(&admin, &prefix).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_that_cannot_check_variables_is_refused_with_advice() {
+    let prefix = common::unique_prefix();
+    let Some(options) = options() else { return };
+    let admin = admin(&options).await;
+    let user = format!("{prefix}app");
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE USER '{user}'@'%' IDENTIFIED BY 'app'; GRANT ALL ON *.* TO '{user}'@'%'; \
+         REVOKE SELECT ON *.* FROM '{user}'@'%'; GRANT SELECT ON `{prefix}%`.* TO '{user}'@'%'; \
+         GRANT SELECT ON information_schema.* TO '{user}'@'%';"
+    )))
+    .execute(&admin)
+    .await
+    .ok();
+    let app = options.clone().username(&user).password("app");
+    let refused = locked(
+        &admin,
+        SchemaPerTenant::builder(app.clone())
+            .schema_prefix(&prefix)
+            .build(),
+    )
+    .await;
+    match refused {
+        Err(Error::Config(msg)) => assert!(msg.contains("allow_user_variables"), "{msg}"),
+        other => panic!("expected a configuration error, got {other:?}"),
+    }
+    // Opting out builds.
+    let schemas = locked(
+        &admin,
+        SchemaPerTenant::builder(app)
+            .schema_prefix(&prefix)
+            .allow_user_variables()
+            .build(),
+    )
+    .await
+    .unwrap();
+    schemas.pool().close().await;
+
+    sqlx::raw_sql(AssertSqlSafe(format!("DROP USER '{user}'@'%'")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    drop_databases(&admin, &prefix).await;
+}

@@ -19,6 +19,8 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
+    # webpki-roots (Mozilla's root certificates), through TLS used only by the tests.
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "MIT-0",
