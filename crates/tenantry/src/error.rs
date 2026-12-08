@@ -81,6 +81,11 @@ pub enum StoreError {
     #[error("tenant `{0}` already exists")]
     AlreadyExists(TenantId),
 
+    /// The id belonged to a tenant that was deleted, and the store doesn't reuse ids: with
+    /// row-level isolation a new tenant under an old id would see the old tenant's rows.
+    #[error("tenant id `{0}` belonged to a deleted tenant and can't be reused")]
+    Retired(TenantId),
+
     /// The store's backend failed (a database error, an unreachable service…).
     #[error("tenant store backend error")]
     Backend(#[source] BoxError),

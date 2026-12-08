@@ -40,6 +40,10 @@ pub trait TenantStore: Send + Sync + 'static {
     fn insert(&self, tenant: &Self::Tenant) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Deletes a tenant. Returns `false` if it didn't exist.
+    ///
+    /// A store for row-level isolation should not let the id be reused (see
+    /// [`StoreError::Retired`]): nothing deletes a tenant's rows from shared tables, so a new tenant
+    /// with the same id would see them.
     fn delete(&self, id: &TenantId) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }
 

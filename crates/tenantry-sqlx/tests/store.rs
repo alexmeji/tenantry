@@ -62,6 +62,20 @@ async fn stores_tenants_and_domains() {
         None
     );
 
+    // A deleted tenant's id is retired: a new tenant can't take it, and inherit its rows.
+    assert!(matches!(
+        store.insert(&hotel("h007")).await,
+        Err(StoreError::Retired(_))
+    ));
+    assert!(store.release_id(&id).await.unwrap());
+    store.insert(&hotel("h007")).await.unwrap();
+
+    // Unless the store is told ids may be reused.
+    let reusing = PgTenantStore::<Hotel>::new(central.clone()).allow_id_reuse();
+    let h009 = "h009".parse().unwrap();
+    assert!(reusing.delete(&h009).await.unwrap());
+    reusing.insert(&hotel("h009")).await.unwrap();
+
     // A malformed id in the table is rejected on read, not trusted.
     sqlx::query(
         "INSERT INTO tenants (id, data) VALUES ('bad', '{\"id\": \"Not Valid\", \"name\": \"x\"}')",

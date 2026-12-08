@@ -143,6 +143,10 @@ CREATE TABLE IF NOT EXISTS tenant_domains (
     tenant_id text NOT NULL REFERENCES tenants (id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS tenant_domains_tenant_id ON tenant_domains (tenant_id);
+CREATE TABLE IF NOT EXISTS tenant_retired_ids (
+    id         text PRIMARY KEY,
+    deleted_at timestamptz NOT NULL DEFAULT now()
+);
 ";
 
 #[cfg(test)]
