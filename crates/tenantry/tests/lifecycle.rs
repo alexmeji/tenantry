@@ -1,5 +1,7 @@
 //! Bootstrappers, events, rollback, panics and cancellation.
 
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use std::time::Duration;
@@ -331,4 +333,202 @@ async fn a_cancelled_create_still_finishes_or_rolls_back() {
         // Stored if and only if provisioning succeeded: never a tenant without its resources.
         assert_eq!(stored, !fail);
     }
+}
+
+/// Records the name before and after an update.
+struct Renames(Trace);
+
+impl tenantry::Listener for Renames {
+    async fn handle(&self, event: &tenantry::TenancyEvent<'_>) -> Result<(), tenantry::BoxError> {
+        if let tenantry::TenancyEvent::Updating { previous, tenant }
+        | tenantry::TenancyEvent::Updated { previous, tenant } = event
+        {
+            let name = |t: &dyn tenantry::AnyTenant| {
+                t.downcast_ref::<common::Hotel>().unwrap().name.clone()
+            };
+            self.0.push(format!(
+                "{}: {} -> {}",
+                event.name(),
+                name(*previous),
+                name(*tenant)
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn renamed(s: &str, name: &str) -> common::Hotel {
+    common::Hotel {
+        name: name.into(),
+        ..hotel(s)
+    }
+}
+
+#[tokio::test]
+async fn update_fires_events_with_both_versions() {
+    let trace = Trace::default();
+    let tenancy = Tenancy::builder(store(&["acme"]))
+        .listener(log(&trace, &[]))
+        .listener(Renames(trace.clone()))
+        .build();
+
+    tenancy
+        .update(renamed("acme", "Acme Resort"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tenancy
+            .store()
+            .find(&id("acme"))
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "Acme Resort"
+    );
+    assert_eq!(
+        trace.entries(),
+        [
+            "event updating acme",
+            "updating: Hotel acme -> Acme Resort",
+            "event updated acme",
+            "updated: Hotel acme -> Acme Resort",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn updating_listener_can_veto() {
+    let tenancy = Tenancy::builder(store(&["acme"]))
+        .listener(log(&Trace::default(), &["updating"]))
+        .build();
+
+    assert!(matches!(
+        tenancy.update(renamed("acme", "Acme Resort")).await,
+        Err(TenancyError::Listener {
+            event: "updating",
+            ..
+        })
+    ));
+    assert_eq!(
+        tenancy
+            .store()
+            .find(&id("acme"))
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "Hotel acme"
+    );
+}
+
+#[tokio::test]
+async fn an_updated_listener_failure_does_not_undo_the_update() {
+    let tenancy = Tenancy::builder(store(&["acme"]))
+        .listener(log(&Trace::default(), &["updated"]))
+        .build();
+
+    tenancy
+        .update(renamed("acme", "Acme Resort"))
+        .await
+        .unwrap();
+    assert_eq!(
+        tenancy
+            .store()
+            .find(&id("acme"))
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "Acme Resort"
+    );
+}
+
+#[tokio::test]
+async fn update_unknown_tenant_is_not_found() {
+    let trace = Trace::default();
+    let tenancy = Tenancy::builder(store(&[]))
+        .listener(log(&trace, &[]))
+        .build();
+    assert!(matches!(
+        tenancy.update(hotel("ghost")).await,
+        Err(TenancyError::NotFound)
+    ));
+    assert!(
+        trace.entries().is_empty(),
+        "no events for a tenant that doesn't exist"
+    );
+}
+
+/// A store written before `update` existed.
+struct OldStore(tenantry::InMemoryStore<common::Hotel>);
+
+impl TenantStore for OldStore {
+    type Tenant = common::Hotel;
+
+    async fn find(
+        &self,
+        id: &tenantry::TenantId,
+    ) -> Result<Option<common::Hotel>, tenantry::StoreError> {
+        self.0.find(id).await
+    }
+    async fn find_by_domain(
+        &self,
+        domain: &str,
+    ) -> Result<Option<common::Hotel>, tenantry::StoreError> {
+        self.0.find_by_domain(domain).await
+    }
+    fn all(
+        &self,
+    ) -> impl futures_core::Stream<Item = Result<common::Hotel, tenantry::StoreError>> + Send + '_
+    {
+        self.0.all()
+    }
+    async fn insert(&self, tenant: &common::Hotel) -> Result<(), tenantry::StoreError> {
+        self.0.insert(tenant).await
+    }
+    async fn delete(&self, id: &tenantry::TenantId) -> Result<bool, tenantry::StoreError> {
+        self.0.delete(id).await
+    }
+}
+
+#[tokio::test]
+async fn a_store_without_update_says_so() {
+    let tenancy = Tenancy::builder(OldStore(store(&["acme"]))).build();
+    assert!(matches!(
+        tenancy.update(renamed("acme", "Acme Resort")).await,
+        Err(TenancyError::Store(tenantry::StoreError::Unsupported(
+            "update"
+        )))
+    ));
+}
+
+#[tokio::test]
+async fn a_cached_store_forgets_an_updated_tenant() {
+    let inner = store(&["acme"]);
+    let cached = tenantry::CachedStore::new(inner.clone(), Duration::from_secs(3600));
+    let tenancy = Tenancy::builder(cached.clone()).build();
+    assert_eq!(
+        cached.find(&id("acme")).await.unwrap().unwrap().name,
+        "Hotel acme"
+    );
+
+    // Through the cache itself.
+    tenancy
+        .update(renamed("acme", "Acme Resort"))
+        .await
+        .unwrap();
+    assert_eq!(
+        cached.find(&id("acme")).await.unwrap().unwrap().name,
+        "Acme Resort"
+    );
+
+    // Through another handle, with the cache listening.
+    let other = Tenancy::builder(inner).listener(cached.clone()).build();
+    other.update(renamed("acme", "Acme Spa")).await.unwrap();
+    assert_eq!(
+        cached.find(&id("acme")).await.unwrap().unwrap().name,
+        "Acme Spa"
+    );
 }

@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Metrics through the `metrics` facade (feature `metrics` on `tenantry-sqlx`, `tenantry-tower` and
   `tenantry-actix`): pool builds, build time, evictions, live pools, free budget, `Exhausted`,
   `TenantBusy`, shared connections closed on release, and requests by outcome. No tenant labels.
+- `Tenancy::update` and `TenantStore::update`: replace a stored tenant, with `Updating` (can veto)
+  and `Updated` events that carry the tenant before and after. Implemented by `InMemoryStore`,
+  `CachedStore` (which forgets the tenant, also as a listener) and the three sqlx stores. The
+  trait method has a default that returns the new `StoreError::Unsupported`, so existing stores
+  keep compiling.
+- A guide chapter on the tenant type: adding, renaming and removing fields, updating tenants and
+  reacting to changes, querying by a field, and writing a store over your own table.
 - `tenantry::resolve::gate`: `Gate`, `Decision` and `Rejection`, the request rules every web
   integration shares.
 - `tenantry-actix`: `TenancyMiddleware`, `CurrentTenant<T>` and `Db` for Actix Web.

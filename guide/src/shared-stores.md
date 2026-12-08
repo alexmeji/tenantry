@@ -33,5 +33,5 @@ prefix. `TenantDir` can't see symbolic links: don't let tenants create them.
 
 Deleting all of a tenant's keys from a shared Redis means scanning the whole keyspace. With an
 epoch read from the tenant, incrementing it moves the tenant to fresh keys at once, and the old
-ones expire with their TTL. Keep the epoch in the tenant row: with `CachedStore` and the
-invalidation listener, every process sees the new value.
+ones expire with their TTL. Keep the epoch in the tenant and bump it with `Tenancy::update`:
+with `CachedStore` and the invalidation listener, every process sees the new value.

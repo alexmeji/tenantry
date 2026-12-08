@@ -45,6 +45,22 @@ pub trait TenantStore: Send + Sync + 'static {
     /// [`StoreError::Retired`]): nothing deletes a tenant's rows from shared tables, so a new tenant
     /// with the same id would see them.
     fn delete(&self, id: &TenantId) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Replaces a stored tenant with `tenant`, matched by id. Returns `false` if it doesn't exist.
+    ///
+    /// The id can't change: it names the tenant's database, schema or rows. Domains are kept.
+    ///
+    /// # Errors
+    ///
+    /// The default implementation returns [`StoreError::Unsupported`], so stores written before
+    /// this method existed keep compiling.
+    fn update(
+        &self,
+        tenant: &Self::Tenant,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let _ = tenant;
+        async { Err(StoreError::Unsupported("update")) }
+    }
 }
 
 /// An in-memory [`TenantStore`], for tests and examples.
@@ -150,5 +166,15 @@ impl<T: Tenant + Clone> TenantStore for InMemoryStore<T> {
         let mut data = self.write();
         data.domains.retain(|_, owner| owner != id);
         Ok(data.tenants.remove(id).is_some())
+    }
+
+    async fn update(&self, tenant: &T) -> Result<bool, StoreError> {
+        Ok(match self.write().tenants.get_mut(tenant.id()) {
+            Some(stored) => {
+                *stored = tenant.clone();
+                true
+            }
+            None => false,
+        })
     }
 }

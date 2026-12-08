@@ -189,6 +189,22 @@ where
         None
     );
 
+    // Updating replaces the data and keeps the domains. Storing the same data again still
+    // counts as found (MySQL reports changed rows, not matched ones, unless told otherwise).
+    assert!(store.update(&hotel("h007")).await.unwrap());
+    let renamed = Hotel {
+        name: "Grand Hotel".into(),
+        ..hotel("h007")
+    };
+    assert!(store.update(&renamed).await.unwrap());
+    assert_eq!(store.find(&id).await.unwrap(), Some(renamed.clone()));
+    assert_eq!(
+        store.find_by_domain("grand.example.com").await.unwrap(),
+        Some(renamed)
+    );
+    assert!(!store.update(&hotel("nobody")).await.unwrap());
+    assert_eq!(store.find(&"nobody".parse().unwrap()).await.unwrap(), None);
+
     // Deleting a tenant removes its domains, and retires its id.
     assert!(store.delete(&id).await.unwrap());
     assert!(!store.delete(&id).await.unwrap());

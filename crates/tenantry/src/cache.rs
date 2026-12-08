@@ -43,8 +43,8 @@ const DEFAULT_MAX_ENTRIES: usize = 10_000;
 ///   [`invalidate`](Self::invalidate) when you learn of a change (from a message queue, for
 ///   example). With database or schema isolation, a tenant whose storage is gone fails at its
 ///   first query anyway.
-/// - Changes to a tenant's data (the store has no update operation) are seen after the TTL, or
-///   after [`invalidate`](Self::invalidate).
+/// - Updating through this store forgets the tenant at once, and as a listener it forgets
+///   tenants updated through [`Tenancy::update`](crate::Tenancy::update) on another handle.
 ///
 /// At most [`max_entries`](Self::max_entries) tenants are kept per lookup kind; past that, expired
 /// entries go first, then arbitrary ones.
@@ -258,6 +258,14 @@ where
         self.invalidate(id);
         deleted
     }
+
+    async fn update(&self, tenant: &S::Tenant) -> Result<bool, StoreError> {
+        // As for delete: a lookup running during the update can't keep the old tenant.
+        self.invalidate(tenant.id());
+        let updated = self.inner.update(tenant).await;
+        self.invalidate(tenant.id());
+        updated
+    }
 }
 
 impl<S: TenantStore> Listener for CachedStore<S>
@@ -265,8 +273,8 @@ where
     S::Tenant: Clone,
 {
     async fn handle(&self, event: &TenancyEvent<'_>) -> Result<(), BoxError> {
-        if let TenancyEvent::Deleted { id } = event {
-            self.invalidate(id);
+        if let TenancyEvent::Deleted { .. } | TenancyEvent::Updated { .. } = event {
+            self.invalidate(event.tenant_id());
         }
         Ok(())
     }

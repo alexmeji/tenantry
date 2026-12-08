@@ -68,6 +68,21 @@ pub enum TenancyEvent<'a> {
         /// The versions applied by this run (empty if the database was up to date).
         versions: &'a [i64],
     },
+    /// A tenant is about to be updated in the store. Can stop the update (to validate a change,
+    /// for example).
+    Updating {
+        /// The tenant as stored before the update.
+        previous: &'a dyn AnyTenant,
+        /// The tenant being stored.
+        tenant: &'a dyn AnyTenant,
+    },
+    /// A tenant was updated in the store.
+    Updated {
+        /// The tenant as stored before the update.
+        previous: &'a dyn AnyTenant,
+        /// The tenant now stored.
+        tenant: &'a dyn AnyTenant,
+    },
     /// A tenant is about to be deleted from the store. Can stop the deletion.
     Deleting {
         /// The tenant's id.
@@ -93,6 +108,8 @@ impl TenancyEvent<'_> {
             Self::Ended { .. } => "ended",
             Self::DatabaseCreated { .. } => "database_created",
             Self::Migrated { .. } => "migrated",
+            Self::Updating { .. } => "updating",
+            Self::Updated { .. } => "updated",
             Self::Deleting { .. } => "deleting",
             Self::Deleted { .. } => "deleted",
         }
@@ -106,6 +123,7 @@ impl TenancyEvent<'_> {
             Self::Creating { .. }
                 | Self::Created { .. }
                 | Self::Initializing { .. }
+                | Self::Updating { .. }
                 | Self::Deleting { .. }
         )
     }
@@ -116,7 +134,9 @@ impl TenancyEvent<'_> {
         match self {
             Self::Creating { tenant }
             | Self::Created { tenant }
-            | Self::Initializing { tenant } => tenant.tenant_id(),
+            | Self::Initializing { tenant }
+            | Self::Updating { tenant, .. }
+            | Self::Updated { tenant, .. } => tenant.tenant_id(),
             Self::Initialized { ctx } | Self::Ending { ctx, .. } => ctx.id(),
             Self::Ended { id, .. }
             | Self::DatabaseCreated { id }

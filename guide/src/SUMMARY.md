@@ -3,6 +3,7 @@
 [Introduction](introduction.md)
 
 - [Getting started](getting-started.md)
+- [Your tenant type](tenant-type.md)
 - [Choosing a strategy](strategies.md)
 - [Resolving the tenant of a request](resolving.md)
 - [Databases and ORMs](databases.md)

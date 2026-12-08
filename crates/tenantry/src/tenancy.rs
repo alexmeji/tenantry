@@ -284,6 +284,39 @@ impl<S: TenantStore> Tenancy<S> {
         }
     }
 
+    /// Updates a tenant: fires `Updating`, replaces it in the store, fires `Updated`. Listeners
+    /// get the tenant as stored before and after.
+    ///
+    /// Scopes already running keep the tenant they started with; new ones see the update (after
+    /// the TTL in other processes' [`CachedStore`](crate::CachedStore), unless they listen for
+    /// changes).
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::NotFound`] if the tenant doesn't exist, [`TenancyError::Listener`] if an
+    /// `Updating` listener rejects it, and [`TenancyError::Store`] if the store fails (including
+    /// [`StoreError::Unsupported`](crate::StoreError::Unsupported) for stores without updates).
+    pub async fn update(&self, tenant: S::Tenant) -> Result<(), TenancyError> {
+        let Some(previous) = self.inner.store.find(tenant.id()).await? else {
+            return Err(TenancyError::NotFound);
+        };
+        self.dispatch(&TenancyEvent::Updating {
+            previous: &previous,
+            tenant: &tenant,
+        })
+        .await?;
+        if !self.inner.store.update(&tenant).await? {
+            return Err(TenancyError::NotFound);
+        }
+        let _ = self
+            .dispatch(&TenancyEvent::Updated {
+                previous: &previous,
+                tenant: &tenant,
+            })
+            .await;
+        Ok(())
+    }
+
     /// Deletes a tenant: fires `Deleting`, deletes it from the store, fires `Deleted`.
     ///
     /// Integrations that own per-tenant resources (such as a database) listen to these events.

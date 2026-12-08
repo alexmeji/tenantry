@@ -86,6 +86,11 @@ pub enum StoreError {
     #[error("tenant id `{0}` belonged to a deleted tenant and can't be reused")]
     Retired(TenantId),
 
+    /// The store doesn't support this operation (such as [`update`](crate::TenantStore::update)
+    /// on a store written before it existed).
+    #[error("the tenant store doesn't support `{0}`")]
+    Unsupported(&'static str),
+
     /// The store's backend failed (a database error, an unreachable service…).
     #[error("tenant store backend error")]
     Backend(#[source] BoxError),

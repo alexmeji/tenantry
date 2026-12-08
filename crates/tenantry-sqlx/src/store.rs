@@ -65,6 +65,7 @@ struct Sql {
     is_retired: &'static str,
     delete_domains: &'static str,
     delete: &'static str,
+    update: &'static str,
     retire: &'static str,
     release: &'static str,
     add_domain: &'static str,
@@ -82,6 +83,7 @@ const POSTGRES: Sql = Sql {
     is_retired: "SELECT EXISTS (SELECT 1 FROM tenant_retired_ids WHERE id = $1)",
     delete_domains: "DELETE FROM tenant_domains WHERE tenant_id = $1",
     delete: "DELETE FROM tenants WHERE id = $1",
+    update: "UPDATE tenants SET data = $1 WHERE id = $2",
     retire: "INSERT INTO tenant_retired_ids (id) VALUES ($1) ON CONFLICT DO NOTHING",
     release: "DELETE FROM tenant_retired_ids WHERE id = $1",
     add_domain: "INSERT INTO tenant_domains (domain, tenant_id) VALUES ($1, $2)",
@@ -99,6 +101,7 @@ const MYSQL: Sql = Sql {
     is_retired: "SELECT EXISTS (SELECT 1 FROM tenant_retired_ids WHERE id = ?)",
     delete_domains: "DELETE FROM tenant_domains WHERE tenant_id = ?",
     delete: "DELETE FROM tenants WHERE id = ?",
+    update: "UPDATE tenants SET data = ? WHERE id = ?",
     retire: "INSERT INTO tenant_retired_ids (id) VALUES (?) ON DUPLICATE KEY UPDATE id = id",
     release: "DELETE FROM tenant_retired_ids WHERE id = ?",
     add_domain: "INSERT INTO tenant_domains (domain, tenant_id) VALUES (?, ?)",
@@ -116,6 +119,7 @@ const SQLITE: Sql = Sql {
     is_retired: "SELECT EXISTS (SELECT 1 FROM tenant_retired_ids WHERE id = ?1)",
     delete_domains: "DELETE FROM tenant_domains WHERE tenant_id = ?1",
     delete: "DELETE FROM tenants WHERE id = ?1",
+    update: "UPDATE tenants SET data = ?1 WHERE id = ?2",
     retire: "INSERT INTO tenant_retired_ids (id) VALUES (?1) ON CONFLICT DO NOTHING",
     release: "DELETE FROM tenant_retired_ids WHERE id = ?1",
     add_domain: "INSERT INTO tenant_domains (domain, tenant_id) VALUES (?1, ?2)",
@@ -380,6 +384,17 @@ macro_rules! tenant_store {
                 }
                 tx.commit().await.map_err(tenantry::StoreError::backend)?;
                 Ok(deleted)
+            }
+
+            async fn update(&self, tenant: &T) -> Result<bool, tenantry::StoreError> {
+                Ok(sqlx::query($sql.update)
+                    .bind(sqlx::types::Json(tenant))
+                    .bind(tenant.id().as_str())
+                    .execute(&self.pool)
+                    .await
+                    .map_err(tenantry::StoreError::backend)?
+                    .rows_affected()
+                    > 0)
             }
         }
     };
