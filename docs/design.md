@@ -167,6 +167,13 @@ Small adjustments made while implementing, recorded so this document stays accur
   - `PgTenantStore` retires deleted ids, so a new tenant can't inherit row-level data.
   - `JwtVerifier` (feature `jwt-jsonwebtoken`). The planned separate `jwt` feature was not needed:
     `BearerTokenResolver` and `TokenVerifier` are part of `http`.
+- **After 0.1.0: frameworks, ORMs and Laravel for Rust (journal 09).**
+  - `tenantry-actix`, `tenantry-diesel` and `tenantry::scoped`; the request rules shared by every
+    web integration moved to `tenantry::resolve::gate`.
+  - `tenantry-laravel`: a Laravel connection per tenant, made the default for its requests, under
+    a global budget; provisioning with Laravel migrations, migrated under a server-side lock.
+  - `TenancyBuilder::spawner`: integrations choose how `Tenancy` starts its own tasks, so a
+    framework's task-local context reaches `Created` listeners and fleet work.
 
 ---
 
