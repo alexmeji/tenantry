@@ -1,0 +1,49 @@
+[package]
+name = "tenantry-laravel"
+description = "Multi-tenancy for Laravel for Rust (laravel-rust), on tenantry: a database, schema or RLS setting per tenant, under a global connection budget"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+# laravel-rust requires 1.99; the other crates keep the workspace's 1.94.
+rust-version = "1.99"
+license.workspace = true
+repository.workspace = true
+keywords = ["multi-tenancy", "tenant", "saas", "laravel", "laravel-rust"]
+categories.workspace = true
+
+[features]
+default = ["postgres"]
+## PostgreSQL connections.
+postgres = ["laravel/database-postgres", "dep:tenantry-postgres"]
+## MySQL connections.
+mysql = ["laravel/database-mysql"]
+## SQLite connections.
+sqlite = ["laravel/database-sqlite"]
+
+[dependencies]
+http.workspace = true
+laravel = { package = "laravel-rust", version = "0.2", default-features = false, features = ["database"] }
+tenantry = { workspace = true, features = ["http"] }
+tenantry-postgres = { workspace = true, optional = true }
+tenantry-tower.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tower-layer.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[example]]
+name = "hotels"
+required-features = ["sqlite"]
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

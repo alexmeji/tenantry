@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `tenantry-laravel`: multi-tenancy for Laravel for Rust. `TenantConnections` registers a Laravel
+  connection per tenant (a PostgreSQL or MySQL database, a SQLite file, a PostgreSQL schema, or
+  Row-Level Security) under a global connection budget with LRU eviction of idle connections;
+  `TenantConnectionLayer` makes it the default connection for the tenant's requests; and
+  `TenancyServiceProvider` installs both with `TenancyLayer`, refuses a role that bypasses RLS,
+  and warns about database-backed stores that would follow the tenant's connection. Needs Rust
+  1.99.
+
 ## [0.2.0] - 2026-12-07
 
 ### Security

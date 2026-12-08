@@ -192,6 +192,10 @@ is bound to the current tenant, and an entity needs no tenant column or filter. 
 For Diesel, [`tenantry-diesel`](crates/tenantry-diesel) gives a pool whose `transaction` runs as
 the current tenant (schema per tenant or row-level, on PostgreSQL).
 
+For [Laravel for Rust](https://crates.io/crates/laravel-rust),
+[`tenantry-laravel`](crates/tenantry-laravel) gives each tenant its own Laravel connection and makes
+it the default for that tenant's requests, so models and queries need no change.
+
 ## Fleets and jobs
 
 ```rust
@@ -317,6 +321,7 @@ To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 | [`tenantry-axum`](crates/tenantry-axum) | The `CurrentTenant<T>` and `Db` extractors. |
 | [`tenantry-diesel`](crates/tenantry-diesel) | Diesel (diesel-async) on PostgreSQL: schema-per-tenant and row-level pools whose tenant setting is local to each transaction. |
 | [`tenantry-actix`](crates/tenantry-actix) | `TenancyMiddleware` and the `CurrentTenant<T>` and `Db` extractors for Actix Web. Same rules as the Tower layer. |
+| [`tenantry-laravel`](crates/tenantry-laravel) | [Laravel for Rust](https://crates.io/crates/laravel-rust): a database connection per tenant (database, file, schema or RLS), made the default connection for that tenant's requests, under a global connection budget. Needs Rust 1.99. |
 | [`tenantry-test`](crates/tenantry-test) | The isolation test harness. |
 
 A step-by-step guide is in [`guide/`](guide/src/SUMMARY.md) (`mdbook serve guide` to read it
