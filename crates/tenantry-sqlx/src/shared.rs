@@ -20,6 +20,9 @@
 //! What "a tenant" means depends on the engine: a `search_path` or a Row-Level Security setting
 //! on PostgreSQL, the default database (`USE`) on MySQL.
 
+// With SQLite alone nothing builds a shared pool.
+#![cfg_attr(not(any(feature = "postgres", feature = "mysql")), allow(dead_code))]
+
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;

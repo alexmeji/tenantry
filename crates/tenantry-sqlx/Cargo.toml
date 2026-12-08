@@ -16,6 +16,8 @@ default = ["postgres", "store"]
 postgres = ["dep:tenantry-postgres", "sqlx/postgres"]
 ## MySQL: database per tenant, schema per tenant.
 mysql = ["sqlx/mysql"]
+## SQLite: a database file per tenant.
+sqlite = ["sqlx/sqlite", "tokio/fs"]
 ## `PgTenantStore`: tenants stored as JSON in the central PostgreSQL database.
 store = ["postgres", "dep:serde", "sqlx/json", "tenantry/serde"]
 
@@ -58,3 +60,7 @@ required-features = ["store"]
 [[test]]
 name = "mysql"
 required-features = ["mysql"]
+
+[[test]]
+name = "sqlite"
+required-features = ["sqlite"]

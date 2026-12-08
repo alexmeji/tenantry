@@ -76,6 +76,8 @@ jobs:
         run: cargo check -p tenantry-sqlx --no-default-features
       - name: tenantry-sqlx with MySQL only
         run: cargo clippy -p tenantry-sqlx --no-default-features --features mysql --all-targets -- -D warnings
+      - name: tenantry-sqlx with SQLite only
+        run: cargo clippy -p tenantry-sqlx --no-default-features --features sqlite --all-targets -- -D warnings
       - name: tenantry-postgres without default features
         run: cargo check -p tenantry-postgres --no-default-features
       - name: tenantry-axum without default features

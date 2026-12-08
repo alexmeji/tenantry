@@ -21,7 +21,7 @@
 //!
 //! # One module per engine
 //!
-//! Each engine has a module with the same names: `postgres`, `mysql` and `sqlite` (behind
+//! Each engine has a module with the same names: [`postgres`], [`mysql`] and [`sqlite`] (behind
 //! the features of the same names). The PostgreSQL names are also at the crate root, so
 //! `tenantry_sqlx::TenantDb` is `tenantry_sqlx::postgres::TenantDb`. They are aliases of the
 //! generic types in [`generic`], the way sqlx's `PgPool` is `Pool<Postgres>`.
@@ -52,8 +52,8 @@ pub use shared::{RowLevelMarker, SchemaMarker};
 pub use store::{PgTenantStore, SETUP_SQL};
 pub use tenantry::database::{DatabaseLocation, InvalidName, TenantWithDatabase};
 
-/// The engine-independent types. Use them through the per-engine aliases (`postgres`,
-/// `mysql`, `sqlite`), or in code that is itself generic over [`Backend`].
+/// The engine-independent types. Use them through the per-engine aliases ([`postgres`],
+/// [`mysql`], [`sqlite`]), or in code that is itself generic over [`Backend`].
 pub mod generic {
     pub use crate::backend::{Backend, Options};
     pub use crate::db::{
@@ -65,6 +65,7 @@ pub mod generic {
 }
 
 /// Declares one engine's aliases.
+#[allow(unused_macros)] // with no engine feature enabled
 macro_rules! engine_aliases {
     ($db:ty, $name:literal) => {
         #[doc = concat!("The current tenant's ", $name, " database. See [`generic::TenantDb`](crate::generic::TenantDb).")]
@@ -111,6 +112,13 @@ pub mod mysql {
     /// Configures a [`SchemaPerTenant`].
     pub type SharedPoolBuilder<M> = crate::generic::SharedPoolBuilder<sqlx::MySql, M>;
     pub use sqlx::MySql;
+}
+
+/// SQLite: a database file per tenant, in one directory.
+#[cfg(feature = "sqlite")]
+pub mod sqlite {
+    engine_aliases!(sqlx::Sqlite, "SQLite");
+    pub use sqlx::Sqlite;
 }
 
 #[cfg(feature = "postgres")]

@@ -22,6 +22,8 @@ use crate::error::Result;
 pub(crate) mod mysql;
 #[cfg(feature = "postgres")]
 pub(crate) mod postgres;
+#[cfg(feature = "sqlite")]
+pub(crate) mod sqlite;
 
 /// The connection options of `DB`, such as `PgConnectOptions`.
 pub type Options<DB> = <<DB as sqlx::Database>::Connection as sqlx::Connection>::Options;
@@ -156,6 +158,7 @@ pub trait Backend: sqlx::Database + sealed::Sealed {
     fn fingerprint(conn: &mut Self::Connection) -> BoxFuture<'_, Result<String>>;
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 /// The server handle of PostgreSQL and MySQL: an admin pool for `CREATE`/`DROP DATABASE`, opened
 /// on first use, and the options tenant connections start from.
 #[doc(hidden)]
@@ -168,6 +171,7 @@ pub struct AdminServer<DB: sqlx::Database> {
     pub(crate) template: Option<String>,
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 impl<DB: sqlx::Database> fmt::Debug for AdminServer<DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Options hold credentials: show neither.
@@ -177,6 +181,7 @@ impl<DB: sqlx::Database> fmt::Debug for AdminServer<DB> {
     }
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 impl<DB: sqlx::Database> AdminServer<DB> {
     pub(crate) async fn admin(&self) -> Result<&Pool<DB>> {
         self.admin
@@ -194,9 +199,11 @@ impl<DB: sqlx::Database> AdminServer<DB> {
     }
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 /// Connections the admin pool may open. Outside the tenant budget; `verify` accounts for them.
 pub(crate) const ADMIN_MAX_CONNECTIONS: u32 = 2;
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 /// The settings of an [`AdminServer`].
 #[doc(hidden)]
 #[derive(Debug)]
@@ -206,6 +213,7 @@ pub struct AdminConfig<O> {
     pub(crate) template: Option<String>,
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 impl<O> Default for AdminConfig<O> {
     fn default() -> Self {
         Self {
@@ -216,6 +224,7 @@ impl<O> Default for AdminConfig<O> {
     }
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 impl<O: Clone> AdminConfig<O> {
     pub(crate) fn into_parts(self) -> Result<(O, O, Option<String>)> {
         let admin = self.admin.ok_or(crate::Error::Config(
