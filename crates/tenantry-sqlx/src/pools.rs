@@ -1,6 +1,6 @@
 //! [`TenantPools`]: one connection pool per tenant database, under a global connection budget.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -73,6 +73,37 @@ impl<DB: Backend> Clone for TenantPools<DB> {
     }
 }
 
+/// Keeps a database in the draining set while it is alive.
+struct DrainingGuard<'a, DB: Backend> {
+    inner: &'a Inner<DB>,
+    database: &'a str,
+}
+
+impl<'a, DB: Backend> DrainingGuard<'a, DB> {
+    fn new(inner: &'a Inner<DB>, database: &'a str) -> Self {
+        *inner
+            .lock()
+            .draining
+            .entry(database.to_owned())
+            .or_insert(0) += 1;
+        Self { inner, database }
+    }
+}
+
+impl<DB: Backend> Drop for DrainingGuard<'_, DB> {
+    fn drop(&mut self) {
+        let mut cache = self.inner.lock();
+        // Counted, so of two concurrent drops the first to finish doesn't reopen the database
+        // while the other is still dropping it.
+        if let Some(count) = cache.draining.get_mut(self.database) {
+            *count -= 1;
+            if *count == 0 {
+                cache.draining.remove(self.database);
+            }
+        }
+    }
+}
+
 struct Inner<DB: Backend> {
     config: Config,
     server: DB::Server,
@@ -99,14 +130,15 @@ struct Config {
 
 struct Cache<DB: Backend> {
     slots: HashMap<String, Arc<Slot<DB>>>,
-    draining: HashSet<String>,
+    /// Databases being dropped, with how many drops of each are in flight.
+    draining: HashMap<String, usize>,
 }
 
 impl<DB: Backend> Default for Cache<DB> {
     fn default() -> Self {
         Self {
             slots: HashMap::new(),
-            draining: HashSet::new(),
+            draining: HashMap::new(),
         }
     }
 }
@@ -163,7 +195,7 @@ impl<DB: Backend> TenantPools<DB> {
         self.start_reaper();
         let slot = {
             let mut cache = self.inner.lock();
-            if cache.draining.contains(database) {
+            if cache.draining.contains_key(database) {
                 return Err(Error::Draining);
             }
             Arc::clone(cache.slots.entry(database.to_owned()).or_insert_with(|| {
@@ -248,8 +280,10 @@ impl<DB: Backend> TenantPools<DB> {
     }
 
     pub(crate) async fn drop_database_named(&self, database: &str) -> Result<()> {
-        self.inner.lock().draining.insert(database.to_owned());
-        let result = async {
+        // Marks the database as draining until this future completes *or is dropped*: a caller
+        // that gives up must not leave the tenant refused forever.
+        let _draining = DrainingGuard::new(&self.inner, database);
+        async {
             self.inner.drain(database).await?;
             DB::drop_database(&self.inner.server, database).await?;
             tracing::info!(
@@ -259,9 +293,7 @@ impl<DB: Backend> TenantPools<DB> {
             );
             Ok(())
         }
-        .await;
-        self.inner.lock().draining.remove(database);
-        result
+        .await
     }
 
     /// Closes pools that have been unused for longer than the pool idle TTL.

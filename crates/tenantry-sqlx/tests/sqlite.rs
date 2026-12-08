@@ -216,3 +216,28 @@ fn a_directory_is_required() {
         Err(Error::Config(_))
     ));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_drop_does_not_lock_the_tenant_out() {
+    let scratch = Scratch::new();
+    let pools = pools(&scratch.0);
+    pools.create_database(&hotel("kept")).await.unwrap();
+    let lease = pools.lease(&hotel("kept")).await.unwrap();
+
+    // The drop waits for the lease; its caller gives up first.
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        pools.drop_database(&hotel("kept")),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    drop(lease);
+
+    // The database was not dropped, and the tenant is served again.
+    let lease = pools.lease(&hotel("kept")).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(lease.pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
