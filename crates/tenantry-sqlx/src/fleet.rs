@@ -3,9 +3,11 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use tenantry::database::TenantWithDatabase;
 use tenantry::fleet::{FleetReport, ForEachTenant};
 use tenantry::{BoxError, TenancyEvent, Tenant, TenantStore};
-use tenantry_postgres::TenantWithDatabase;
+
+use crate::backend::Backend;
 
 use crate::db::Isolation;
 use crate::error::{Error, Result};
@@ -48,9 +50,9 @@ pub trait MigrateFleet {
     ///
     /// [`Error::Unsupported`] in row-level mode, where all tenants share one schema: migrate it
     /// once, with sqlx directly. Per-tenant failures are in the report, not in the error.
-    fn migrate(
+    fn migrate<DB: Backend>(
         self,
-        isolation: impl Into<Isolation>,
+        isolation: impl Into<Isolation<DB>>,
         migrator: impl Into<MigratorRef>,
     ) -> impl Future<Output = Result<FleetReport<Vec<i64>>>> + Send;
 }
@@ -60,9 +62,9 @@ where
     S: TenantStore,
     S::Tenant: TenantWithDatabase,
 {
-    fn migrate(
+    fn migrate<DB: Backend>(
         self,
-        isolation: impl Into<Isolation>,
+        isolation: impl Into<Isolation<DB>>,
         migrator: impl Into<MigratorRef>,
     ) -> impl Future<Output = Result<FleetReport<Vec<i64>>>> + Send {
         let isolation = isolation.into();

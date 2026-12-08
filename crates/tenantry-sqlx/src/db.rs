@@ -7,59 +7,75 @@ use std::sync::Arc;
 
 use sqlx::migrate::Migrator;
 use sqlx::pool::PoolConnection;
-use sqlx::postgres::{PgConnection, PgPool, Postgres};
-// `AssertSqlSafe` marks SQL built at runtime. Every such string here comes from
-// `tenantry_postgres::sql`, which splices only validated, quoted names.
-use sqlx::{AssertSqlSafe, Transaction};
+use sqlx::{Pool, Transaction};
+use tenantry::database::{TenantWithDatabase, object_name};
 use tenantry::{Bootstrapper, BoxError, ContextBuilder, TenancyError, TenantId};
-use tenantry_postgres::sql::{self, TenantSetting};
-use tenantry_postgres::{TenantWithDatabase, object_name, quote_ident};
 use tokio::sync::OnceCell;
 
+use crate::backend::{Backend, Mode};
 use crate::error::{Error, Result};
 use crate::pools::{PoolLease, TenantPools};
-use crate::shared::{Mode, RowLevel, SchemaPerTenant, SharedPool, apply};
+use crate::shared::{RowLevel, SchemaPerTenant, SharedPool};
 
-/// How tenants' data is kept apart. Three strategies, on PostgreSQL:
+/// How tenants' data is kept apart.
 ///
-/// | Strategy | Where a tenant's data lives | What keeps it apart |
-/// |---|---|---|
-/// | [`Database`](Isolation::Database) | its own database | separate connections per database |
-/// | [`Schema`](Isolation::Schema) | its own schema in one database | each connection's `search_path` |
-/// | [`RowLevel`](Isolation::RowLevel) | shared tables, a tenant column | PostgreSQL Row-Level Security |
+/// | Strategy | Where a tenant's data lives | What keeps it apart | Engines |
+/// |---|---|---|---|
+/// | [`Database`](Isolation::Database) | its own database | separate connections per database | PostgreSQL, MySQL, SQLite (a file each) |
+/// | [`Schema`](Isolation::Schema) | its own schema on one server | each connection's `search_path` (PostgreSQL) or `USE` (MySQL) | PostgreSQL, MySQL |
+/// | [`RowLevel`](Isolation::RowLevel) | shared tables, a tenant column | Row-Level Security | PostgreSQL |
 ///
 /// Application code doesn't change between them: it asks [`TenantDb`] for a connection, a
 /// transaction or a pool, and gets one that can only see the current tenant's data.
-#[derive(Clone, Debug)]
 #[non_exhaustive]
-pub enum Isolation {
+pub enum Isolation<DB: Backend> {
     /// Database per tenant.
-    Database(TenantPools),
+    Database(TenantPools<DB>),
     /// Schema per tenant.
-    Schema(SchemaPerTenant),
+    Schema(SchemaPerTenant<DB>),
     /// Single database, rows tagged with a tenant column.
-    RowLevel(RowLevel),
+    RowLevel(RowLevel<DB>),
 }
 
-impl From<TenantPools> for Isolation {
-    fn from(pools: TenantPools) -> Self {
+impl<DB: Backend> Clone for Isolation<DB> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Database(pools) => Self::Database(pools.clone()),
+            Self::Schema(schemas) => Self::Schema(schemas.clone()),
+            Self::RowLevel(row_level) => Self::RowLevel(row_level.clone()),
+        }
+    }
+}
+
+impl<DB: Backend> fmt::Debug for Isolation<DB> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(pools) => f.debug_tuple("Database").field(pools).finish(),
+            Self::Schema(schemas) => f.debug_tuple("Schema").field(schemas).finish(),
+            Self::RowLevel(row_level) => f.debug_tuple("RowLevel").field(row_level).finish(),
+        }
+    }
+}
+
+impl<DB: Backend> From<TenantPools<DB>> for Isolation<DB> {
+    fn from(pools: TenantPools<DB>) -> Self {
         Self::Database(pools)
     }
 }
 
-impl From<SchemaPerTenant> for Isolation {
-    fn from(schemas: SchemaPerTenant) -> Self {
+impl<DB: Backend> From<SchemaPerTenant<DB>> for Isolation<DB> {
+    fn from(schemas: SchemaPerTenant<DB>) -> Self {
         Self::Schema(schemas)
     }
 }
 
-impl From<RowLevel> for Isolation {
-    fn from(row_level: RowLevel) -> Self {
+impl<DB: Backend> From<RowLevel<DB>> for Isolation<DB> {
+    fn from(row_level: RowLevel<DB>) -> Self {
         Self::RowLevel(row_level)
     }
 }
 
-impl Isolation {
+impl<DB: Backend> Isolation<DB> {
     /// The strategy's name: `database-per-tenant`, `schema-per-tenant` or `row-level`.
     #[must_use]
     pub fn name(&self) -> &'static str {
@@ -76,7 +92,7 @@ impl Isolation {
     /// # Errors
     ///
     /// [`Error::InvalidName`] if the tenant's database or schema name is invalid.
-    pub fn tenant_db<T: TenantWithDatabase + ?Sized>(&self, tenant: &T) -> Result<TenantDb> {
+    pub fn tenant_db<T: TenantWithDatabase + ?Sized>(&self, tenant: &T) -> Result<TenantDb<DB>> {
         let target = match self {
             Self::Database(pools) => Target::Database {
                 pools: pools.clone(),
@@ -88,14 +104,15 @@ impl Isolation {
                 Target::Shared {
                     shared: schemas.shared.clone(),
                     mode: Mode::Schema,
-                    setting: TenantSetting::search_path(&schema, &schemas.extra_search_path),
+                    setting: DB::schema_setting(&schema, &schemas.extra_search_path),
                     schema: Some(schema),
                 }
             }
             Self::RowLevel(row_level) => Target::Shared {
                 shared: row_level.shared.clone(),
                 mode: Mode::RowLevel,
-                setting: TenantSetting::tenant_id(tenant.id()),
+                setting: DB::row_level_setting(tenant.id())
+                    .ok_or(Error::Unsupported("row-level isolation on this database"))?,
                 schema: None,
             },
         };
@@ -107,8 +124,8 @@ impl Isolation {
         })
     }
 
-    /// Creates the storage of a new tenant: its database (`CREATE DATABASE`) or its schema
-    /// (`CREATE SCHEMA`). Nothing to do in row-level mode.
+    /// Creates the storage of a new tenant: its database (`CREATE DATABASE`, or a file with
+    /// SQLite) or its schema (`CREATE SCHEMA`). Nothing to do in row-level mode.
     ///
     /// # Errors
     ///
@@ -119,16 +136,10 @@ impl Isolation {
             Self::Schema(schemas) => {
                 let schema = object_name(&schemas.prefix, tenant.id(), &tenant.database())?;
                 let pool = &schemas.shared.pool;
-                let exists: bool = sqlx::query_scalar(sql::SCHEMA_EXISTS)
-                    .bind(&schema)
-                    .fetch_one(pool)
-                    .await?;
-                if exists {
+                if DB::schema_exists(pool, &schema).await? {
                     return Err(Error::AlreadyExists(schema));
                 }
-                sqlx::query(AssertSqlSafe(sql::create_schema(&schema)))
-                    .execute(pool)
-                    .await?;
+                DB::create_schema(pool, &schema).await?;
                 tracing::info!(schema, "tenant schema created");
                 Ok(())
             }
@@ -138,9 +149,9 @@ impl Isolation {
 
     /// Runs `migrator` on `tenant`'s database or schema and returns the versions it applied.
     ///
-    /// In schema mode the migrations run with only the tenant's schema on the `search_path`, so
-    /// unqualified names in migrations (and sqlx's `_sqlx_migrations` table) land in that schema.
-    /// Refer to objects in other schemas, such as extensions in `public`, by qualified name.
+    /// In schema mode the migrations run with only the tenant's schema selected, so unqualified
+    /// names in migrations (and sqlx's `_sqlx_migrations` table) land in that schema. Refer to
+    /// objects in other schemas, such as extensions in `public`, by qualified name.
     ///
     /// # Errors
     ///
@@ -156,35 +167,17 @@ impl Isolation {
             Self::Database(pools) => pools.migrate(tenant, migrator).await,
             Self::Schema(schemas) => {
                 let schema = object_name(&schemas.prefix, tenant.id(), &tenant.database())?;
-                let exists: bool = sqlx::query_scalar(sql::SCHEMA_EXISTS)
-                    .bind(&schema)
-                    .fetch_one(&schemas.shared.pool)
-                    .await?;
-                if !exists {
+                if !DB::schema_exists(&schemas.shared.pool, &schema).await? {
                     return Err(Error::SchemaMissing(schema));
                 }
-                // A one-connection pool whose only schema is the tenant's, closed afterwards.
-                let search_path: Arc<str> = Arc::from(quote_ident(&schema));
-                let pool = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(1)
-                    .after_connect(move |conn, _| {
-                        let setting = TenantSetting::SearchPath(search_path.to_string());
-                        Box::pin(
-                            async move { apply(conn, Mode::Schema, Some(&setting), false).await },
-                        )
-                    })
-                    .connect_with((*schemas.options).clone())
-                    .await?;
-                let result = crate::migrate::run(&pool, migrator).await;
-                pool.close().await;
-                result
+                DB::migrate_schema(&schemas.options, &schema, migrator).await
             }
             Self::RowLevel(_) => Err(Error::Unsupported("row-level")),
         }
     }
 
     /// Deletes the storage of `tenant`: drops its database (after draining its pool) or its
-    /// schema (`DROP SCHEMA … CASCADE`). **This destroys data.**
+    /// schema, with everything in it. **This destroys data.**
     ///
     /// In row-level mode this does nothing: delete the tenant's rows with your own statements, or
     /// with `ON DELETE CASCADE` foreign keys to the tenants table.
@@ -197,9 +190,7 @@ impl Isolation {
             Self::Database(pools) => pools.drop_database(tenant).await,
             Self::Schema(schemas) => {
                 let schema = object_name(&schemas.prefix, tenant.id(), &tenant.database())?;
-                sqlx::query(AssertSqlSafe(sql::drop_schema(&schema)))
-                    .execute(&schemas.shared.pool)
-                    .await?;
+                DB::drop_schema(&schemas.shared.pool, &schema).await?;
                 tracing::info!(schema, "tenant schema dropped");
                 Ok(())
             }
@@ -213,9 +204,9 @@ impl Isolation {
 ///
 /// Anything else (no tenant scope, a central scope, a context without a `TenantDb`, or a
 /// `TenantDb` for another pool) gives `None`: no tenant.
-pub(crate) fn ambient_setting(pool_id: u64) -> Option<TenantSetting> {
+pub(crate) fn ambient_setting<DB: Backend>(pool_id: u64) -> Option<DB::Setting> {
     let ctx = tenantry::try_current()?;
-    let db = ctx.get::<TenantDb>().ok()?;
+    let db = ctx.get::<TenantDb<DB>>().ok()?;
     match &db.inner.target {
         Target::Shared {
             shared, setting, ..
@@ -248,32 +239,39 @@ pub(crate) fn ambient_setting(pool_id: u64) -> Option<TenantSetting> {
 ///
 /// Cheap to clone. In database-per-tenant mode, the tenant's pool can't be evicted while any
 /// clone exists.
-#[derive(Clone)]
-pub struct TenantDb {
-    inner: Arc<DbInner>,
+pub struct TenantDb<DB: Backend> {
+    inner: Arc<DbInner<DB>>,
 }
 
-struct DbInner {
+impl<DB: Backend> Clone for TenantDb<DB> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct DbInner<DB: Backend> {
     tenant: TenantId,
-    target: Target,
+    target: Target<DB>,
 }
 
-enum Target {
+enum Target<DB: Backend> {
     Database {
-        pools: TenantPools,
+        pools: TenantPools<DB>,
         database: String,
-        lease: OnceCell<PoolLease>,
+        lease: OnceCell<PoolLease<DB>>,
     },
     Shared {
-        shared: SharedPool,
+        shared: SharedPool<DB>,
         mode: Mode,
-        setting: TenantSetting,
+        setting: DB::Setting,
         /// The schema, in schema mode (for `Debug`).
         schema: Option<String>,
     },
 }
 
-impl TenantDb {
+impl<DB: Backend> TenantDb<DB> {
     /// The current tenant's database.
     ///
     /// # Errors
@@ -299,7 +297,7 @@ impl TenantDb {
     ///
     /// Connection errors, [`Error::Exhausted`] if a new tenant pool can't get budget, and
     /// [`Error::TransactionRequired`] for shared pools configured with `transaction_pooler()`.
-    pub async fn acquire(&self) -> Result<TenantConnection> {
+    pub async fn acquire(&self) -> Result<TenantConnection<DB>> {
         match &self.inner.target {
             Target::Database { .. } => {
                 let lease = self.lease().await?;
@@ -320,8 +318,8 @@ impl TenantDb {
                 let mut conn = shared.pool.acquire().await?;
                 // Inside this tenant's scope the pool's hooks already applied the setting. In
                 // manual mode (no scope, or another tenant's), apply it explicitly.
-                if ambient_setting(shared.id).as_ref() != Some(setting) {
-                    apply(&mut conn, *mode, Some(setting), false).await?;
+                if ambient_setting::<DB>(shared.id).as_ref() != Some(setting) {
+                    DB::apply(&mut conn, *mode, Some(setting), false).await?;
                 }
                 Ok(TenantConnection { conn, _lease: None })
             }
@@ -330,13 +328,13 @@ impl TenantDb {
 
     /// Begins a transaction that can only see this tenant's data.
     ///
-    /// In the shared-database modes the tenant setting is scoped to the transaction
+    /// On PostgreSQL's shared modes the tenant setting is scoped to the transaction
     /// (`SET LOCAL`), so PostgreSQL itself discards it at commit or rollback.
     ///
     /// # Errors
     ///
     /// Connection errors, and [`Error::Exhausted`] if a new tenant pool can't get budget.
-    pub async fn begin(&self) -> Result<TenantTransaction> {
+    pub async fn begin(&self) -> Result<TenantTransaction<DB>> {
         match &self.inner.target {
             Target::Database { .. } => {
                 let lease = self.lease().await?;
@@ -352,13 +350,13 @@ impl TenantDb {
                 ..
             } => {
                 let mut tx = shared.pool.begin().await?;
-                apply(&mut tx, *mode, Some(setting), true).await?;
+                DB::apply(&mut tx, *mode, Some(setting), true).await?;
                 Ok(TenantTransaction { tx, _lease: None })
             }
         }
     }
 
-    /// A [`PgPool`] for this tenant, for libraries and ORMs that take a pool rather than a
+    /// A sqlx [`Pool`] for this tenant, for libraries and ORMs that take a pool rather than a
     /// connection, such as SeaORM (`SqlxPostgresConnector::from_sqlx_postgres_pool`).
     ///
     /// - **Database per tenant:** the tenant's own pool. It stays open while this `TenantDb` (or
@@ -372,7 +370,7 @@ impl TenantDb {
     /// For shared pools: [`TenancyError::NoTenant`] when not called inside this tenant's scope,
     /// and [`Error::TransactionRequired`] with `transaction_pooler()`. For database per tenant:
     /// [`Error::Exhausted`] and connection errors.
-    pub async fn pool(&self) -> Result<PgPool> {
+    pub async fn pool(&self) -> Result<Pool<DB>> {
         match &self.inner.target {
             Target::Database { .. } => Ok(self.lease().await?.pool().clone()),
             Target::Shared {
@@ -381,7 +379,7 @@ impl TenantDb {
                 if shared.transactions_only {
                     return Err(Error::TransactionRequired);
                 }
-                if ambient_setting(shared.id).as_ref() != Some(setting) {
+                if ambient_setting::<DB>(shared.id).as_ref() != Some(setting) {
                     return Err(TenancyError::NoTenant.into());
                 }
                 Ok(shared.pool.clone())
@@ -389,7 +387,7 @@ impl TenantDb {
         }
     }
 
-    async fn lease(&self) -> Result<&PoolLease> {
+    async fn lease(&self) -> Result<&PoolLease<DB>> {
         let Target::Database {
             pools,
             database,
@@ -406,10 +404,11 @@ impl TenantDb {
     }
 }
 
-impl fmt::Debug for TenantDb {
+impl<DB: Backend> fmt::Debug for TenantDb<DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("TenantDb");
         s.field("tenant", &self.inner.tenant);
+        s.field("backend", &<DB as sqlx::Database>::NAME);
         match &self.inner.target {
             Target::Database { database, .. } => s.field("database", database),
             Target::Shared {
@@ -422,40 +421,41 @@ impl fmt::Debug for TenantDb {
     }
 }
 
-/// A connection from [`TenantDb::acquire`]. Dereferences to [`PgConnection`].
-pub struct TenantConnection {
-    conn: PoolConnection<Postgres>,
-    _lease: Option<PoolLease>,
+/// A connection from [`TenantDb::acquire`]. Dereferences to the engine's connection, such as
+/// `PgConnection`.
+pub struct TenantConnection<DB: Backend> {
+    conn: PoolConnection<DB>,
+    _lease: Option<PoolLease<DB>>,
 }
 
-impl Deref for TenantConnection {
-    type Target = PgConnection;
+impl<DB: Backend> Deref for TenantConnection<DB> {
+    type Target = DB::Connection;
 
-    fn deref(&self) -> &PgConnection {
+    fn deref(&self) -> &DB::Connection {
         &self.conn
     }
 }
 
-impl DerefMut for TenantConnection {
-    fn deref_mut(&mut self) -> &mut PgConnection {
+impl<DB: Backend> DerefMut for TenantConnection<DB> {
+    fn deref_mut(&mut self) -> &mut DB::Connection {
         &mut self.conn
     }
 }
 
-impl fmt::Debug for TenantConnection {
+impl<DB: Backend> fmt::Debug for TenantConnection<DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenantConnection").finish_non_exhaustive()
     }
 }
 
-/// A transaction from [`TenantDb::begin`]. Dereferences to [`PgConnection`]; rolled back on drop
-/// unless committed.
-pub struct TenantTransaction {
-    tx: Transaction<'static, Postgres>,
-    _lease: Option<PoolLease>,
+/// A transaction from [`TenantDb::begin`]. Dereferences to the engine's connection; rolled back
+/// on drop unless committed.
+pub struct TenantTransaction<DB: Backend> {
+    tx: Transaction<'static, DB>,
+    _lease: Option<PoolLease<DB>>,
 }
 
-impl TenantTransaction {
+impl<DB: Backend> TenantTransaction<DB> {
     /// Commits the transaction.
     ///
     /// # Errors
@@ -475,21 +475,21 @@ impl TenantTransaction {
     }
 }
 
-impl Deref for TenantTransaction {
-    type Target = PgConnection;
+impl<DB: Backend> Deref for TenantTransaction<DB> {
+    type Target = DB::Connection;
 
-    fn deref(&self) -> &PgConnection {
+    fn deref(&self) -> &DB::Connection {
         &self.tx
     }
 }
 
-impl DerefMut for TenantTransaction {
-    fn deref_mut(&mut self) -> &mut PgConnection {
+impl<DB: Backend> DerefMut for TenantTransaction<DB> {
+    fn deref_mut(&mut self) -> &mut DB::Connection {
         &mut self.tx
     }
 }
 
-impl fmt::Debug for TenantTransaction {
+impl<DB: Backend> fmt::Debug for TenantTransaction<DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenantTransaction").finish_non_exhaustive()
     }
@@ -498,14 +498,14 @@ impl fmt::Debug for TenantTransaction {
 /// Puts a [`TenantDb`] in every tenant context: automatic mode.
 ///
 /// Cheap: no connection is opened until the application asks for one.
-pub struct SqlxBootstrapper<T> {
-    isolation: Isolation,
+pub struct SqlxBootstrapper<T, DB: Backend> {
+    isolation: Isolation<DB>,
     _tenant: PhantomData<fn() -> T>,
 }
 
-impl<T> SqlxBootstrapper<T> {
+impl<T, DB: Backend> SqlxBootstrapper<T, DB> {
     /// A bootstrapper for `isolation` (a [`TenantPools`], [`SchemaPerTenant`] or [`RowLevel`]).
-    pub fn new(isolation: impl Into<Isolation>) -> Self {
+    pub fn new(isolation: impl Into<Isolation<DB>>) -> Self {
         Self {
             isolation: isolation.into(),
             _tenant: PhantomData,
@@ -513,7 +513,7 @@ impl<T> SqlxBootstrapper<T> {
     }
 }
 
-impl<T> fmt::Debug for SqlxBootstrapper<T> {
+impl<T, DB: Backend> fmt::Debug for SqlxBootstrapper<T, DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SqlxBootstrapper")
             .field("isolation", &self.isolation.name())
@@ -521,7 +521,7 @@ impl<T> fmt::Debug for SqlxBootstrapper<T> {
     }
 }
 
-impl<T: TenantWithDatabase> Bootstrapper for SqlxBootstrapper<T> {
+impl<T: TenantWithDatabase, DB: Backend> Bootstrapper for SqlxBootstrapper<T, DB> {
     async fn bootstrap(&self, ctx: &mut ContextBuilder) -> Result<(), BoxError> {
         let tenant = ctx.tenant();
         let Some(tenant) = tenant.downcast_ref::<T>() else {

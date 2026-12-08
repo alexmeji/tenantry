@@ -6,23 +6,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-// `AssertSqlSafe` marks SQL built at runtime: here only `tenantry_postgres::sql` DDL, which
-// splices validated, quoted database names.
-use sqlx::AssertSqlSafe;
+use sqlx::Pool;
 use sqlx::migrate::Migrator;
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::pool::PoolOptions;
+use tenantry::database::{TenantWithDatabase, validate_prefix};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
+use crate::backend::Backend;
 use crate::error::{Error, Result};
-use tenantry_postgres::sql;
-use tenantry_postgres::{DatabaseLocation, TenantWithDatabase, object_name, validate_prefix};
 
 /// How long to wait between checks while waiting for budget or for a pool to drain.
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// Connections the admin pool (used for `CREATE DATABASE` / `DROP DATABASE`) may open. They are
-/// outside the tenant budget; [`TenantPools::verify`] accounts for them.
-const ADMIN_MAX_CONNECTIONS: u32 = 2;
 
 /// One connection pool per tenant database, under a global connection budget.
 ///
@@ -30,8 +24,8 @@ const ADMIN_MAX_CONNECTIONS: u32 = 2;
 ///
 /// # The budget
 ///
-/// PostgreSQL limits the number of open connections (`max_connections`). With a database per
-/// tenant and a pool per database, the sum of every pool's connections must stay under that
+/// Database servers limit the number of open connections (`max_connections` on PostgreSQL and
+/// MySQL). With a database per tenant and a pool per database, the sum of every pool's connections must stay under that
 /// limit, and idle connections count just as much as busy ones.
 ///
 /// Each tenant pool therefore **reserves** `per_tenant_max_connections` units of a global budget
@@ -64,19 +58,27 @@ const ADMIN_MAX_CONNECTIONS: u32 = 2;
 ///     .build()?;
 /// # Ok(()) }
 /// ```
-#[derive(Clone)]
-pub struct TenantPools {
-    inner: Arc<Inner>,
+///
+/// Generic over the database engine; use it through `tenantry_sqlx::TenantPools` (PostgreSQL),
+/// `tenantry_sqlx::mysql::TenantPools` or `tenantry_sqlx::sqlite::TenantPools`.
+pub struct TenantPools<DB: Backend> {
+    inner: Arc<Inner<DB>>,
 }
 
-struct Inner {
+impl<DB: Backend> Clone for TenantPools<DB> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct Inner<DB: Backend> {
     config: Config,
-    admin_options: PgConnectOptions,
-    tenant_options: PgConnectOptions,
-    admin: OnceCell<PgPool>,
+    server: DB::Server,
     budget: Arc<Semaphore>,
     builds: Semaphore,
-    cache: Mutex<Cache>,
+    cache: Mutex<Cache<DB>>,
     epoch: Instant,
     reaper_started: AtomicBool,
     pool_builds: AtomicU64,
@@ -93,34 +95,41 @@ struct Config {
     acquire_timeout: Duration,
     drain_timeout: Duration,
     verify_database: bool,
-    template: Option<String>,
 }
 
-#[derive(Default)]
-struct Cache {
-    slots: HashMap<String, Arc<Slot>>,
+struct Cache<DB: Backend> {
+    slots: HashMap<String, Arc<Slot<DB>>>,
     draining: HashSet<String>,
 }
 
+impl<DB: Backend> Default for Cache<DB> {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+            draining: HashSet::new(),
+        }
+    }
+}
+
 /// A cache entry. The pool is built at most once (single-flight), by whoever leases it first.
-struct Slot {
+struct Slot<DB: Backend> {
     database: String,
     /// Milliseconds since `Inner::epoch`, for LRU ordering.
     last_used: AtomicU64,
-    built: OnceCell<Built>,
+    built: OnceCell<Built<DB>>,
 }
 
-struct Built {
-    pool: PgPool,
+struct Built<DB: Backend> {
+    pool: Pool<DB>,
     /// The slice of the global budget this pool holds. Returned when `Built` is dropped, which
     /// only happens after the pool is closed.
     _reservation: OwnedSemaphorePermit,
 }
 
-impl TenantPools {
+impl<DB: Backend> TenantPools<DB> {
     /// Starts configuring a `TenantPools`.
     #[must_use]
-    pub fn builder() -> TenantPoolsBuilder {
+    pub fn builder() -> TenantPoolsBuilder<DB> {
         TenantPoolsBuilder::default()
     }
 
@@ -130,7 +139,7 @@ impl TenantPools {
     ///
     /// [`Error::InvalidName`] if the name would be invalid or too long.
     pub fn database_name<T: TenantWithDatabase + ?Sized>(&self, tenant: &T) -> Result<String> {
-        Ok(object_name(
+        Ok(tenantry::database::object_name(
             &self.inner.config.prefix,
             tenant.id(),
             &tenant.database(),
@@ -146,11 +155,11 @@ impl TenantPools {
     ///
     /// [`Error::Exhausted`] if the budget stays full, [`Error::Draining`] if the database is being
     /// dropped, and connection errors.
-    pub async fn lease<T: TenantWithDatabase + ?Sized>(&self, tenant: &T) -> Result<PoolLease> {
+    pub async fn lease<T: TenantWithDatabase + ?Sized>(&self, tenant: &T) -> Result<PoolLease<DB>> {
         self.lease_database(&self.database_name(tenant)?).await
     }
 
-    pub(crate) async fn lease_database(&self, database: &str) -> Result<PoolLease> {
+    pub(crate) async fn lease_database(&self, database: &str) -> Result<PoolLease<DB>> {
         self.start_reaper();
         let slot = {
             let mut cache = self.inner.lock();
@@ -180,8 +189,8 @@ impl TenantPools {
         Ok(lease)
     }
 
-    /// Creates the database of `tenant` (`CREATE DATABASE`), from the template database if one is
-    /// configured.
+    /// Creates the database of `tenant`: `CREATE DATABASE` (from the template database, if one is
+    /// configured), or a new file with SQLite.
     ///
     /// # Errors
     ///
@@ -197,8 +206,9 @@ impl TenantPools {
 
     /// Runs `migrator` on `tenant`'s database and returns the versions it applied.
     ///
-    /// sqlx takes an advisory lock while migrating, so concurrent runs against the same database
-    /// (for example from several replicas) wait for each other instead of colliding.
+    /// sqlx takes a lock while migrating (an advisory lock on PostgreSQL, `GET_LOCK` on MySQL), so
+    /// concurrent runs against the same database (for example from several replicas) wait for each
+    /// other instead of colliding.
     ///
     /// # Errors
     ///
@@ -218,10 +228,10 @@ impl TenantPools {
         migrator: &Migrator,
     ) -> Result<Vec<i64>> {
         let lease = self.lease_database(database).await?;
-        crate::migrate::run(lease.pool(), migrator).await
+        crate::backend::migrate(lease.pool(), migrator).await
     }
 
-    /// Drops `tenant`'s database (`DROP DATABASE … WITH (FORCE)`).
+    /// Drops `tenant`'s database (`DROP DATABASE`, or deletes the file with SQLite).
     ///
     /// New leases for the database are refused from the start. Its pool is drained: this waits
     /// (up to the drain timeout) for every lease to be released, then closes the pool, then drops
@@ -241,11 +251,12 @@ impl TenantPools {
         self.inner.lock().draining.insert(database.to_owned());
         let result = async {
             self.inner.drain(database).await?;
-            let admin = self.inner.admin().await?;
-            sqlx::query(AssertSqlSafe(sql::drop_database(database)))
-                .execute(admin)
-                .await?;
-            tracing::info!(database, "tenant database dropped");
+            DB::drop_database(&self.inner.server, database).await?;
+            tracing::info!(
+                database,
+                backend = <DB as sqlx::Database>::NAME,
+                "tenant database dropped"
+            );
             Ok(())
         }
         .await;
@@ -281,7 +292,7 @@ impl TenantPools {
         }
     }
 
-    /// Checks the budget against the server's `max_connections`.
+    /// Checks the budget against the server's connection limit.
     ///
     /// With `replicas` processes using the same configuration, the worst case is
     /// `replicas × (global_max_connections + admin connections)`. Call this at startup.
@@ -289,24 +300,16 @@ impl TenantPools {
     /// # Errors
     ///
     /// [`Error::BudgetTooLarge`] if the worst case exceeds what the server allows for
-    /// non-superusers, and database errors.
+    /// non-superusers, [`Error::Unsupported`] with SQLite (which has no server), and database
+    /// errors.
     pub async fn verify(&self, replicas: u32) -> Result<BudgetReport> {
-        let admin = self.inner.admin().await?;
-        let max: String = sqlx::query_scalar(sql::MAX_CONNECTIONS)
-            .fetch_one(admin)
-            .await?;
-        let reserved: String = sqlx::query_scalar(sql::SUPERUSER_RESERVED_CONNECTIONS)
-            .fetch_one(admin)
-            .await?;
-        let parse = |s: String| {
-            s.trim()
-                .parse::<u32>()
-                .map_err(|_| Error::Config("unexpected server setting"))
+        let Some((server_max, available)) = DB::connection_limit(&self.inner.server).await? else {
+            return Err(Error::Unsupported(
+                "a connection budget check without a server",
+            ));
         };
-        let server_max = parse(max)?;
-        let available = server_max.saturating_sub(parse(reserved)?);
         let required =
-            replicas.saturating_mul(self.inner.config.global_max + ADMIN_MAX_CONNECTIONS);
+            replicas.saturating_mul(self.inner.config.global_max + DB::ADMIN_CONNECTIONS);
         let report = BudgetReport {
             server_max_connections: server_max,
             available,
@@ -331,7 +334,7 @@ impl TenantPools {
         };
         // A `Weak` pointer, so the reaper doesn't keep the pools alive: when the last
         // `TenantPools` is dropped, `upgrade` fails and the task ends.
-        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
+        let weak: Weak<Inner<DB>> = Arc::downgrade(&self.inner);
         let period = (self.inner.config.pool_idle_ttl / 2)
             .clamp(Duration::from_secs(1), Duration::from_secs(30));
         handle.spawn(async move {
@@ -346,8 +349,8 @@ impl TenantPools {
     }
 }
 
-impl Inner {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
+impl<DB: Backend> Inner<DB> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cache<DB>> {
         // Every critical section is a few map operations that can't panic halfway, so a poisoned
         // lock still holds consistent data.
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
@@ -357,22 +360,7 @@ impl Inner {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    async fn admin(&self) -> Result<&PgPool> {
-        self.admin
-            .get_or_try_init(|| async {
-                PgPoolOptions::new()
-                    .max_connections(ADMIN_MAX_CONNECTIONS)
-                    .min_connections(0)
-                    .acquire_timeout(self.config.acquire_timeout)
-                    .idle_timeout(Some(Duration::from_secs(30)))
-                    .connect_with(self.admin_options.clone())
-                    .await
-            })
-            .await
-            .map_err(Error::from)
-    }
-
-    async fn build(&self, database: &str) -> Result<Built> {
+    async fn build(&self, database: &str) -> Result<Built<DB>> {
         let _build_permit = self
             .builds
             .acquire()
@@ -380,20 +368,20 @@ impl Inner {
             .map_err(|_| Error::Config("pool build limiter closed"))?;
         let reservation = self.reserve().await?;
 
-        let mut options = PgPoolOptions::new()
+        let mut options = PoolOptions::<DB>::new()
             .max_connections(self.config.per_tenant)
             .min_connections(0)
             .acquire_timeout(self.config.acquire_timeout)
             .idle_timeout(self.config.idle_timeout);
 
         if self.config.verify_database {
-            let expected: Arc<str> = Arc::from(database);
+            let expected: Arc<str> = Arc::from(DB::expected_database(&self.server, database));
             options = options.after_connect(move |conn, _meta| {
                 let expected = Arc::clone(&expected);
                 Box::pin(async move {
-                    let actual: String = sqlx::query_scalar(sql::CURRENT_DATABASE)
-                        .fetch_one(&mut *conn)
-                        .await?;
+                    let actual = DB::current_database(conn)
+                        .await
+                        .map_err(|err| sqlx::Error::Configuration(err.into()))?;
                     if actual != *expected {
                         tracing::error!(expected = %expected, actual = %actual, "tenant connection opened on the wrong database");
                         return Err(sqlx::Error::Configuration(
@@ -412,7 +400,7 @@ impl Inner {
         // `connect_with` opens one connection right away, so a missing database or bad
         // credentials fail here, and the reservation is returned when `reservation` drops.
         let pool = options
-            .connect_with(self.tenant_options.clone().database(database))
+            .connect_with(DB::tenant_options(&self.server, database))
             .await?;
         self.pool_builds.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(database, "tenant pool built");
@@ -455,7 +443,7 @@ impl Inner {
 
     /// Removes and returns the least recently used slot nobody holds a lease on, optionally only
     /// if it was last used before `cutoff_ms`.
-    fn take_idle(&self, cutoff_ms: Option<u64>) -> Option<Arc<Slot>> {
+    fn take_idle(&self, cutoff_ms: Option<u64>) -> Option<Arc<Slot<DB>>> {
         let mut cache = self.lock();
         // A strong count of 1 means the cache's own reference is the only one. Leases are only
         // created from the cache under this lock, or cloned from an existing lease (which would
@@ -471,7 +459,7 @@ impl Inner {
     }
 
     /// Closes an evicted slot's pool, then releases its budget.
-    async fn close(&self, slot: Arc<Slot>) {
+    async fn close(&self, slot: Arc<Slot<DB>>) {
         // The slot is out of the cache and had no leases, so this is the last reference.
         let Ok(slot) = Arc::try_unwrap(slot) else {
             tracing::error!("evicted tenant pool is still referenced; leaving it to close on drop");
@@ -517,24 +505,20 @@ impl Inner {
     }
 
     async fn create_database(&self, database: &str) -> Result<()> {
-        let admin = self.admin().await?;
-        let exists: bool = sqlx::query_scalar(sql::DATABASE_EXISTS)
-            .bind(database)
-            .fetch_one(admin)
-            .await?;
-        if exists {
-            return Err(Error::AlreadyExists(database.to_owned()));
-        }
-        let ddl = sql::create_database(database, self.config.template.as_deref());
-        sqlx::query(AssertSqlSafe(ddl)).execute(admin).await?;
-        tracing::info!(database, "tenant database created");
+        DB::create_database(&self.server, database).await?;
+        tracing::info!(
+            database,
+            backend = <DB as sqlx::Database>::NAME,
+            "tenant database created"
+        );
         Ok(())
     }
 }
 
-impl fmt::Debug for TenantPools {
+impl<DB: Backend> fmt::Debug for TenantPools<DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenantPools")
+            .field("backend", &<DB as sqlx::Database>::NAME)
             .field("config", &self.inner.config)
             .field("stats", &self.stats())
             .finish_non_exhaustive()
@@ -543,22 +527,31 @@ impl fmt::Debug for TenantPools {
 
 /// A lease on a tenant's connection pool. While any lease exists, the pool can't be evicted.
 ///
-/// Dereferences to [`PgPool`], so it works anywhere sqlx takes a pool:
+/// Dereferences to the sqlx [`Pool`], so it works anywhere sqlx takes a pool:
 /// `query.fetch_all(lease.pool())`.
 ///
-/// Don't keep a clone of the inner `PgPool` beyond the lease: once the lease is gone the pool may
-/// be closed, and queries on it fail.
-#[derive(Clone)]
-pub struct PoolLease {
-    slot: Arc<Slot>,
-    pool: PgPool,
+/// Don't keep a clone of the inner pool beyond the lease: once the lease is gone the pool may be
+/// closed, and queries on it fail.
+pub struct PoolLease<DB: Backend> {
+    slot: Arc<Slot<DB>>,
+    pool: Pool<DB>,
     epoch: Instant,
 }
 
-impl PoolLease {
+impl<DB: Backend> Clone for PoolLease<DB> {
+    fn clone(&self) -> Self {
+        Self {
+            slot: Arc::clone(&self.slot),
+            pool: self.pool.clone(),
+            epoch: self.epoch,
+        }
+    }
+}
+
+impl<DB: Backend> PoolLease<DB> {
     /// The pool.
     #[must_use]
-    pub fn pool(&self) -> &PgPool {
+    pub fn pool(&self) -> &Pool<DB> {
         &self.pool
     }
 
@@ -574,15 +567,15 @@ impl PoolLease {
     }
 }
 
-impl std::ops::Deref for PoolLease {
-    type Target = PgPool;
+impl<DB: Backend> std::ops::Deref for PoolLease<DB> {
+    type Target = Pool<DB>;
 
-    fn deref(&self) -> &PgPool {
+    fn deref(&self) -> &Pool<DB> {
         &self.pool
     }
 }
 
-impl Drop for PoolLease {
+impl<DB: Backend> Drop for PoolLease<DB> {
     fn drop(&mut self) {
         // Recency is "last released", so a pool used by a long request isn't the first evicted
         // right after.
@@ -590,7 +583,7 @@ impl Drop for PoolLease {
     }
 }
 
-impl fmt::Debug for PoolLease {
+impl<DB: Backend> fmt::Debug for PoolLease<DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PoolLease")
             .field("database", &self.slot.database)
@@ -620,26 +613,36 @@ pub struct PoolStats {
 pub struct BudgetReport {
     /// The server's `max_connections`.
     pub server_max_connections: u32,
-    /// `max_connections` minus the connections reserved for superusers.
+    /// `max_connections` minus the connections reserved for superusers (on PostgreSQL).
     pub available: u32,
     /// The worst case for the given number of replicas.
     pub required: u32,
 }
 
 /// Configures [`TenantPools`]. Created by [`TenantPools::builder`].
-#[derive(Debug)]
-pub struct TenantPoolsBuilder {
-    admin: Option<std::result::Result<PgConnectOptions, sqlx::Error>>,
-    tenant: Option<PgConnectOptions>,
+///
+/// Where tenant databases live is set with engine-specific methods: `admin_url` for PostgreSQL
+/// and MySQL, `directory` for SQLite.
+pub struct TenantPoolsBuilder<DB: Backend> {
+    pub(crate) server: DB::ServerConfig,
     config: Config,
     max_concurrent_builds: usize,
 }
 
-impl Default for TenantPoolsBuilder {
+impl<DB: Backend> fmt::Debug for TenantPoolsBuilder<DB> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantPoolsBuilder")
+            .field("backend", &<DB as sqlx::Database>::NAME)
+            .field("server", &self.server)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<DB: Backend> Default for TenantPoolsBuilder<DB> {
     fn default() -> Self {
         Self {
-            admin: None,
-            tenant: None,
+            server: DB::ServerConfig::default(),
             config: Config {
                 prefix: String::from("tenant_"),
                 global_max: 100,
@@ -649,39 +652,13 @@ impl Default for TenantPoolsBuilder {
                 acquire_timeout: Duration::from_secs(5),
                 drain_timeout: Duration::from_secs(10),
                 verify_database: true,
-                template: None,
             },
             max_concurrent_builds: 8,
         }
     }
 }
 
-impl TenantPoolsBuilder {
-    /// The server and credentials for administrative statements (`CREATE DATABASE`,
-    /// `DROP DATABASE`), as a URL. The database in the URL is the one the admin pool connects to
-    /// (usually `postgres`).
-    #[must_use]
-    pub fn admin_url(mut self, url: &str) -> Self {
-        self.admin = Some(url.parse());
-        self
-    }
-
-    /// Same as [`admin_url`](Self::admin_url), with options.
-    #[must_use]
-    pub fn admin_options(mut self, options: PgConnectOptions) -> Self {
-        self.admin = Some(Ok(options));
-        self
-    }
-
-    /// The server and credentials for tenant connections. The database is replaced by each
-    /// tenant's. Defaults to the admin options; set it to connect tenants with a less privileged
-    /// role.
-    #[must_use]
-    pub fn tenant_options(mut self, options: PgConnectOptions) -> Self {
-        self.tenant = Some(options);
-        self
-    }
-
+impl<DB: Backend> TenantPoolsBuilder<DB> {
     /// The prefix of tenant database names (default `tenant_`). Must match `[a-z_][a-z0-9_]*`.
     #[must_use]
     pub fn database_prefix(mut self, prefix: &str) -> Self {
@@ -743,19 +720,11 @@ impl TenantPoolsBuilder {
         self
     }
 
-    /// Whether every new tenant connection checks `current_database()` against the tenant's
-    /// database (default `true`). It costs one round-trip per connection opened, not per query.
+    /// Whether every new tenant connection checks which database it opened against the tenant's
+    /// (default `true`). It costs one round-trip per connection opened, not per query.
     #[must_use]
     pub fn verify_database(mut self, verify: bool) -> Self {
         self.config.verify_database = verify;
-        self
-    }
-
-    /// A database to copy when creating tenant databases (`CREATE DATABASE … TEMPLATE …`).
-    /// Copying an already-migrated template is much faster than migrating from scratch.
-    #[must_use]
-    pub fn template_database(mut self, template: &str) -> Self {
-        self.config.template = Some(template.to_owned());
         self
     }
 
@@ -765,19 +734,9 @@ impl TenantPoolsBuilder {
     ///
     /// [`Error::Config`] for missing or inconsistent settings, [`Error::InvalidName`] for
     /// a bad prefix or template name, and [`Error::Sqlx`] for an unparsable admin URL.
-    pub fn build(self) -> Result<TenantPools> {
-        let admin_options = self
-            .admin
-            .ok_or(Error::Config("an admin URL or admin options are required"))??;
+    pub fn build(self) -> Result<TenantPools<DB>> {
         let config = self.config;
         validate_prefix(&config.prefix)?;
-        if let Some(template) = &config.template {
-            object_name(
-                "",
-                &tenantry::TenantId::from(0_u64),
-                &DatabaseLocation::Named(template.clone()),
-            )?;
-        }
         if config.per_tenant == 0 || config.global_max == 0 {
             return Err(Error::Config("connection limits must be at least 1"));
         }
@@ -795,9 +754,7 @@ impl TenantPoolsBuilder {
             usize::try_from(config.global_max).map_err(|_| Error::Config("budget too large"))?;
         Ok(TenantPools {
             inner: Arc::new(Inner {
-                tenant_options: self.tenant.unwrap_or_else(|| admin_options.clone()),
-                admin_options,
-                admin: OnceCell::new(),
+                server: DB::server(self.server, config.acquire_timeout)?,
                 budget: Arc::new(Semaphore::new(budget)),
                 builds: Semaphore::new(self.max_concurrent_builds),
                 cache: Mutex::new(Cache::default()),

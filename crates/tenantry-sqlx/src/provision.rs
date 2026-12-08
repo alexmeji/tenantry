@@ -8,7 +8,9 @@ use tenantry::{BoxError, Events, Listener, TenancyEvent, Tenant, TenantStore};
 
 use crate::db::Isolation;
 use crate::error::Error;
-use tenantry_postgres::TenantWithDatabase;
+use tenantry::database::TenantWithDatabase;
+
+use crate::backend::Backend;
 
 /// A listener that gives every new tenant its storage (creates and migrates its database or
 /// schema), synchronously: when [`Tenancy::create`](tenantry::Tenancy::create)
@@ -35,8 +37,8 @@ use tenantry_postgres::TenantWithDatabase;
 ///     .build();
 /// # }
 /// ```
-pub struct Provisioner<S> {
-    isolation: Isolation,
+pub struct Provisioner<S, DB: Backend> {
+    isolation: Isolation<DB>,
     migrator: Option<MigratorRef>,
     events: Events<S>,
     deprovision_on_delete: bool,
@@ -90,7 +92,7 @@ impl From<Migrator> for MigratorRef {
     }
 }
 
-impl<S> Provisioner<S>
+impl<S, DB: Backend> Provisioner<S, DB>
 where
     S: TenantStore,
     S::Tenant: TenantWithDatabase,
@@ -98,7 +100,7 @@ where
     /// A provisioner for `isolation`. Build it inside
     /// [`TenancyBuilder::listener_with`](tenantry::TenancyBuilder::listener_with), which provides
     /// `events`.
-    pub fn new(isolation: impl Into<Isolation>, events: Events<S>) -> Self {
+    pub fn new(isolation: impl Into<Isolation<DB>>, events: Events<S>) -> Self {
         Self {
             isolation: isolation.into(),
             migrator: None,
@@ -167,7 +169,7 @@ where
     }
 }
 
-impl<S> Listener for Provisioner<S>
+impl<S, DB: Backend> Listener for Provisioner<S, DB>
 where
     S: TenantStore,
     S::Tenant: TenantWithDatabase,
@@ -186,7 +188,7 @@ where
     }
 }
 
-impl<S> fmt::Debug for Provisioner<S> {
+impl<S, DB: Backend> fmt::Debug for Provisioner<S, DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Provisioner")
             .field("isolation", &self.isolation)

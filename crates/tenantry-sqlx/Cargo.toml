@@ -11,17 +11,19 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["store"]
-## `PgTenantStore`: tenants stored as JSON in the central database.
-store = ["dep:serde", "sqlx/json", "tenantry/serde"]
+default = ["postgres", "store"]
+## PostgreSQL: database per tenant, schema per tenant, row-level.
+postgres = ["dep:tenantry-postgres", "sqlx/postgres"]
+## `PgTenantStore`: tenants stored as JSON in the central PostgreSQL database.
+store = ["postgres", "dep:serde", "sqlx/json", "tenantry/serde"]
 
 [dependencies]
 futures-core.workspace = true
 futures-util.workspace = true
 serde = { workspace = true, optional = true }
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "migrate"] }
 tenantry.workspace = true
-tenantry-postgres.workspace = true
+tenantry-postgres = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 tracing.workspace = true
