@@ -174,7 +174,11 @@ impl Backend for Postgres {
                 Mode::RowLevel => sql::RELEASE_ROW_LEVEL,
                 Mode::Schema => sql::RELEASE_SCHEMA,
             };
-            let in_transaction: bool = sqlx::query_scalar(reset).fetch_one(&mut *conn).await?;
+            // Through the simple query protocol: there, both timestamps come from the same
+            // message. With the extended protocol (prepared statements) they come from different
+            // messages and differ even outside a transaction.
+            let row = sqlx::raw_sql(reset).fetch_one(&mut *conn).await?;
+            let in_transaction: bool = sqlx::Row::try_get(&row, 0)?;
             if in_transaction {
                 return Ok(false);
             }

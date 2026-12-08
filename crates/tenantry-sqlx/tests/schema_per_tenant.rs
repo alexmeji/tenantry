@@ -421,3 +421,34 @@ async fn reserved_names_are_refused() {
     conn.close().await.unwrap();
     common::drop_databases(&admin, &database).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clean_connections_are_reused_not_reopened() {
+    let Some((admin, database, _options, schemas, tenancy)) = single_connection().await else {
+        return;
+    };
+    let backend_pid = || async {
+        let db = TenantDb::current().unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        pid
+    };
+    let first = tenancy.run(hotel("alpha"), backend_pid()).await.unwrap();
+    for id in ["beta", "alpha", "beta"] {
+        // Give the release hook time to run before the next checkout.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let pid = tenancy.run(hotel(id), backend_pid()).await.unwrap();
+        assert_eq!(
+            pid, first,
+            "the connection was closed on release instead of reused"
+        );
+    }
+
+    drop(tenancy);
+    schemas.pool().close().await;
+    common::drop_databases(&admin, &database).await;
+}
