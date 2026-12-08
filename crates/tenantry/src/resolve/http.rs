@@ -52,10 +52,8 @@ impl HostSource {
             return normalize(forwarded);
         }
 
-        let header = single_header(parts, &header::HOST)?
-            .map(normalize)
-            .transpose()?
-            .flatten();
+        let raw_header = single_header(parts, &header::HOST)?;
+        let header = raw_header.map(normalize).transpose()?.flatten();
         let authority = parts
             .uri
             .authority()
@@ -64,6 +62,12 @@ impl HostSource {
             .flatten();
         match (header, authority) {
             (Some(h), Some(a)) if h != a => {
+                Err(ResolveError::Invalid("host and authority disagree"))
+            }
+            // A `Host` that names no domain (an IP literal, or empty) beside a domain in the
+            // request target disagrees too: a proxy routing on `Host` and this resolver would see
+            // different requests.
+            (None, Some(_)) if raw_header.is_some() => {
                 Err(ResolveError::Invalid("host and authority disagree"))
             }
             (Some(h), _) => Ok(Some(h)),
@@ -232,10 +236,22 @@ impl<S: TenantStore> SubdomainResolver<S> {
     }
 
     /// The subdomain label of `host`, if `host` is under a central domain.
+    ///
+    /// A central domain itself is never a tenant, even under another central domain
+    /// (`app.example.com` with central `example.com` and `app.example.com`). When several match,
+    /// the longest wins, so the result doesn't depend on the order they were given in.
     fn label<'h>(&self, host: &'h str) -> Option<&'h str> {
+        if self.central.iter().any(|central| central == host) {
+            return None;
+        }
         self.central
             .iter()
-            .find_map(|central| host.strip_suffix(central.as_str())?.strip_suffix('.'))
+            .filter_map(|central| {
+                let label = host.strip_suffix(central.as_str())?.strip_suffix('.')?;
+                Some((central.len(), label))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, label)| label)
     }
 }
 
@@ -483,11 +499,37 @@ mod tests {
         let conflict = parts("http://b.example.com/", &[("host", "a.example.com")]);
         assert!(HostSource::Direct.host(&conflict).is_err());
 
+        // A Host naming no domain beside a domain in the request target.
+        for host in ["127.0.0.1", ".", "[::1]:8080"] {
+            let ip = parts("http://victim.example.com/", &[("host", host)]);
+            assert!(HostSource::Direct.host(&ip).is_err(), "{host}");
+        }
+
         let agree = parts("http://a.example.com:80/", &[("host", "a.example.com")]);
         assert_eq!(
             HostSource::Direct.host(&agree).unwrap().as_deref(),
             Some("a.example.com")
         );
+    }
+
+    #[test]
+    fn central_domains_are_never_tenants() {
+        #[derive(Clone)]
+        struct T(crate::TenantId);
+        impl crate::Tenant for T {
+            fn id(&self) -> &crate::TenantId {
+                &self.0
+            }
+        }
+        let store = crate::InMemoryStore::<T>::new();
+        for central in [["app.example.com", "example.com"], ["example.com", "app.example.com"]] {
+            let resolver = SubdomainResolver::new(store.clone(), central);
+            // A central domain is not the tenant `app`, whatever the order.
+            assert_eq!(resolver.label("app.example.com"), None);
+            // The longest central domain wins.
+            assert_eq!(resolver.label("acme.app.example.com"), Some("acme"));
+            assert_eq!(resolver.label("acme.example.com"), Some("acme"));
+        }
     }
 
     #[test]
