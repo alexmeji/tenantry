@@ -47,3 +47,10 @@ path = "fuzz_targets/jwt_claims.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "scoped"
+path = "fuzz_targets/scoped.rs"
+test = false
+doc = false
+bench = false

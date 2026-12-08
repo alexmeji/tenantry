@@ -37,6 +37,7 @@ mod id;
 mod job;
 mod propagate;
 pub mod resolve;
+pub mod scoped;
 mod store;
 mod tenancy;
 mod tenant;

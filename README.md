@@ -290,7 +290,7 @@ fuzzing weekly. To run them yourself:
 ```sh
 cargo llvm-cov --workspace --all-features --exclude tenantry-examples   # line coverage
 cargo bench -p tenantry                                                  # criterion benchmarks
-cd fuzz && cargo +nightly fuzz run host                                  # also tenant_id, resolvers, jwt_claims
+cd fuzz && cargo +nightly fuzz run host                                  # also tenant_id, resolvers, jwt_claims, scoped
 ```
 
 The fuzz targets check properties, not only crashes: an accepted `TenantId` matches its
